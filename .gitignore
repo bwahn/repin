@@ -1,0 +1,8 @@
+bin/
+dist/
+*.tar.gz
+*.tgz
+*.key
+*.pem
+deploy/demo/work/
+.DS_Store
