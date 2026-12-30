@@ -1,0 +1,50 @@
+services:
+  tomcat-managed:
+    build:
+      context: ./image
+      dockerfile: Dockerfile
+      args:
+        LAYOUT: managed
+    image: repin-demo/tomcat-managed
+    container_name: repin-demo-tomcat-managed
+    environment:
+      CATALINA_HOME: /opt/tomcat/current
+      CATALINA_BASE: /var/lib/tomcat/app-a
+      JAVA_HOME: /opt/java/current
+    ports:
+      - "127.0.0.1:8081:8080"
+    volumes:
+      - repin-state-managed:/var/lib/repin
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 20s
+
+  tomcat-unmanaged:
+    build:
+      context: ./image
+      dockerfile: Dockerfile
+      args:
+        LAYOUT: unmanaged
+    image: repin-demo/tomcat-unmanaged
+    container_name: repin-demo-tomcat-unmanaged
+    environment:
+      CATALINA_HOME: /opt/tomcat/current
+      CATALINA_BASE: /opt/tomcat/current
+      JAVA_HOME: /opt/java/current
+    ports:
+      - "127.0.0.1:8082:8080"
+    volumes:
+      - repin-state-unmanaged:/var/lib/repin
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 20s
+
+volumes:
+  repin-state-managed:
+  repin-state-unmanaged:

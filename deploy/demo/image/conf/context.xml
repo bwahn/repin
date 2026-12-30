@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- repin demo lab — synthetic secret-masker fixtures, placeholder values only -->
+<Context>
+  <Parameter name="demo.api.token" value="FAKE_API_TOKEN_DEMO_ONLY" override="false"/>
+  <Parameter name="demo.password.expiry.days" value="90" override="false"/>
+  <WatchedResource>WEB-INF/web.xml</WatchedResource>
+</Context>

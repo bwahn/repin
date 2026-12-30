@@ -21,7 +21,7 @@ lint:
 	fi
 
 demo-up:
-	docker compose -f deploy/demo/docker-compose.yml up -d
+	docker compose -f deploy/demo/docker-compose.yml up -d --build
 
 demo-down:
 	docker compose -f deploy/demo/docker-compose.yml down

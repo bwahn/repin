@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  repin demo lab server.xml — synthetic configuration for local testing only.
+  Secret-masker fixture (fake, not a real credential — internal/masker should
+  redact this before any scan output, diff, or log tail is printed):
+  <Resource name="jdbc/DemoDB" auth="Container" type="javax.sql.DataSource"
+            username="demo_user" password="FAKE_DB_PASS_DO_NOT_USE"
+            driverClassName="org.postgresql.Driver"
+            url="jdbc:postgresql://db.demo.internal:5432/appdb"/>
+-->
+<Server port="8005" shutdown="SHUTDOWN">
+  <Listener className="org.apache.catalina.startup.VersionLoggerListener"/>
+  <Listener className="org.apache.catalina.core.AprLifecycleListener" SSLEngine="off"/>
+  <Listener className="org.apache.catalina.core.JreMemoryLeakPreventionListener"/>
+  <Listener className="org.apache.catalina.core.ThreadLocalLeakPreventionListener"/>
+
+  <Service name="Catalina">
+    <Connector port="8080" protocol="HTTP/1.1"
+               connectionTimeout="20000"
+               redirectPort="8443"/>
+
+    <Engine name="Catalina" defaultHost="localhost">
+      <Host name="localhost" appBase="webapps"
+            unpackWARs="true" autoDeploy="true">
+      </Host>
+    </Engine>
+  </Service>
+</Server>
