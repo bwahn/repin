@@ -1,0 +1,150 @@
+// Package spec defines the shared types used across repin-agent packages:
+// manifest/payload shapes, runtime inventory, on-disk state, and execution
+// results. See docs/architecture.md and docs/manifest-schema.md for the
+// authoritative field semantics; this file follows them verbatim.
+package spec
+
+// TargetKind identifies the runtime a manifest upgrades.
+type TargetKind string
+
+const (
+	TargetTomcat TargetKind = "tomcat"
+	TargetJDK    TargetKind = "jdk"
+)
+
+// RunnerMode selects how the service is stopped/started around a swap.
+type RunnerMode string
+
+const (
+	RunnerModeSystemd  RunnerMode = "systemd"
+	RunnerModeCatalina RunnerMode = "catalina"
+)
+
+// LayoutStatus classifies whether repin can safely manage an instance.
+type LayoutStatus string
+
+const (
+	LayoutManaged   LayoutStatus = "MANAGED"
+	LayoutUnmanaged LayoutStatus = "UNMANAGED"
+)
+
+// Exit codes, per docs/architecture.md "Exit codes".
+const (
+	ExitSuccess            = 0
+	ExitValidationOrRefused = 1
+	ExitRolledBack          = 2
+	ExitCriticalFailure     = 3
+)
+
+// DefaultFatalLogPatterns are always active, in addition to any patterns a
+// manifest adds within the bound enforced at verify time.
+var DefaultFatalLogPatterns = []string{
+	"UnsupportedClassVersionError",
+	"NoSuchMethodError",
+	"ClassNotFoundException",
+	"Address already in use",
+}
+
+// ArtifactSpec describes exactly one of url or local_path (XOR), per
+// docs/manifest-schema.md "Artifact rules".
+type ArtifactSpec struct {
+	Version   string `json:"version"`
+	URL       string `json:"url,omitempty"`
+	LocalPath string `json:"local_path,omitempty"`
+	SHA256    string `json:"sha256"`
+}
+
+// HTTPHealthcheck polls a loopback-only URL after swap/restart.
+type HTTPHealthcheck struct {
+	URL            string `json:"url"`
+	ExpectedStatus int    `json:"expected_status"`
+	TimeoutSeconds int    `json:"timeout_seconds"`
+}
+
+// LogPatternHealthcheck tails a fixed, literal file path for fatal patterns.
+type LogPatternHealthcheck struct {
+	Path string `json:"path"`
+}
+
+// HealthcheckSpec requires at least one of HTTP or LogPattern to be set.
+type HealthcheckSpec struct {
+	HTTP       *HTTPHealthcheck       `json:"http,omitempty"`
+	LogPattern *LogPatternHealthcheck `json:"log_pattern,omitempty"`
+}
+
+// ManifestPayload is the signed payload: the manifest's fields in their
+// declared struct order, with signature entirely omitted. Canonical JSON
+// serialization (belongs in internal/manifest) must use json.NewEncoder
+// with SetEscapeHTML(false), with the single trailing newline Encode
+// appends trimmed before Ed25519 sign/verify, per
+// docs/manifest-schema.md "Canonicalization rule".
+type ManifestPayload struct {
+	TaskID           string       `json:"task_id"`
+	Target           TargetKind   `json:"target"`
+	SymlinkPath      string       `json:"symlink_path"`
+	CatalinaBase     string       `json:"catalina_base,omitempty"`
+	ServiceName      string       `json:"service_name"`
+	RunnerMode       RunnerMode   `json:"runner_mode"`
+	Artifact         ArtifactSpec `json:"artifact"`
+	Healthcheck      HealthcheckSpec `json:"healthcheck"`
+	FatalLogPatterns []string     `json:"fatal_log_patterns"`
+	ExpiresAt        string       `json:"expires_at"`
+}
+
+// Manifest wraps the signed payload with its detached signature.
+type Manifest struct {
+	ManifestPayload
+	Signature string `json:"signature"`
+}
+
+// InstanceInfo describes one discovered Tomcat or JDK instance.
+type InstanceInfo struct {
+	PID                  int          `json:"pid,omitempty"`
+	JavaHome             string       `json:"java_home"`
+	CatalinaHome         string       `json:"catalina_home,omitempty"`
+	CatalinaBase         string       `json:"catalina_base,omitempty"`
+	ResolvedJavaHome     string       `json:"resolved_java_home"`
+	ResolvedCatalinaHome string       `json:"resolved_catalina_home,omitempty"`
+	JVMVersion           string       `json:"jvm_version,omitempty"`
+	Status               LayoutStatus `json:"status"`
+	UnmanagedReason      string       `json:"unmanaged_reason,omitempty"`
+	MaskedConfigSnippets map[string]string `json:"masked_config_snippets,omitempty"`
+}
+
+// HostInventory is the full set of instances discovered by scan.
+type HostInventory struct {
+	Instances []InstanceInfo `json:"instances"`
+}
+
+// InProgressMarker records a task interrupted mid-swap, used for crash
+// recovery per docs/architecture.md "Crash-recovery behavior".
+type InProgressMarker struct {
+	TaskID string `json:"task_id"`
+	Phase  string `json:"phase"`
+}
+
+// StateFile is the atomically-written /var/lib/repin/state.json contents.
+type StateFile struct {
+	ActiveSnapshotID     string            `json:"active_snapshot_id"`
+	LastSuccessfulTaskID string            `json:"last_successful_task_id"`
+	InProgress           *InProgressMarker `json:"in_progress,omitempty"`
+}
+
+// SnapshotMetadata is written to snapshots/<timestamp>-<task-id>/metadata.json
+// before a swap, referencing (not copying) the previous version directory.
+type SnapshotMetadata struct {
+	TaskID               string   `json:"task_id"`
+	Timestamp            string   `json:"timestamp"`
+	PreviousTargetPath   string   `json:"previous_target_path"`
+	ManifestSnapshotPath string   `json:"manifest_snapshot_path"`
+	PreRestartLogOffset  int64    `json:"pre_restart_log_offset"`
+}
+
+// ExecutionResult is the outcome of running a subcommand.
+type ExecutionResult struct {
+	ExitCode     int    `json:"exit_code"`
+	Status       string `json:"status"`
+	Phase        string `json:"phase"`
+	Message      string `json:"message"`
+	MaskedLogTail string `json:"masked_log_tail,omitempty"`
+}
