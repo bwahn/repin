@@ -110,12 +110,12 @@ func Check(ctx context.Context, hc spec.HealthcheckSpec, fatalPatterns []string,
 
 	for {
 		if hc.LogPattern != nil {
-			matched, pattern, newOffset, tail, exists, err := scanLog(hc.LogPattern.Path, logOffset, fatalPatterns, opts.MaxTailBytes)
+			matched, pattern, newOffset, tail, exists, _ := scanLog(hc.LogPattern.Path, logOffset, fatalPatterns, opts.MaxTailBytes)
 			logOffset = newOffset
 			if exists {
 				logReady = true
 			}
-			if err == nil && matched {
+			if matched {
 				return Result{Status: StatusFatal, MatchedPattern: pattern, MaskedLogTail: masker.MaskText(tail)}
 			}
 		}
@@ -138,9 +138,9 @@ func Check(ctx context.Context, hc spec.HealthcheckSpec, fatalPatterns []string,
 			// Re-check newly appended log bytes right before declaring
 			// healthy so a fatal pattern always wins over a concurrent 200.
 			if hc.LogPattern != nil {
-				matched, pattern, newOffset, tail, _, err := scanLog(hc.LogPattern.Path, logOffset, fatalPatterns, opts.MaxTailBytes)
+				matched, pattern, newOffset, tail, _, _ := scanLog(hc.LogPattern.Path, logOffset, fatalPatterns, opts.MaxTailBytes)
 				logOffset = newOffset
-				if err == nil && matched {
+				if matched {
 					return Result{Status: StatusFatal, MatchedPattern: pattern, MaskedLogTail: masker.MaskText(tail)}
 				}
 			}
