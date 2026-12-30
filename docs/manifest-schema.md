@@ -1,0 +1,81 @@
+# repin manifest schema (v0.1)
+
+A manifest is a single typed JSON document describing one upgrade task for one runtime (Tomcat *or* JDK — never both in one manifest). It contains no shell strings anywhere; every field is a typed value consumed through fixed `exec.Command` argv slices.
+
+## Fields
+
+| Field | Type | Notes |
+|---|---|---|
+| `task_id` | string | Opaque identifier for this task. |
+| `target` | enum: `"tomcat"` \| `"jdk"` | One runtime per manifest (v0.1). A combined Tomcat+JDK upgrade is two manifests applied in a documented sequence (JDK first, then Tomcat, or vice versa, per operator intent) — never a joint schema. |
+| `symlink_path` | string (path) | The repin-owned symlink that gets swapped: `CATALINA_HOME` for `tomcat`, `JAVA_HOME` for `jdk`. Must resolve inside the allowlist. |
+| `catalina_base` | string (path) | Tomcat only; omitted/ignored for `target: "jdk"`. The static instance directory. Must be distinct from `symlink_path`, inside the allowlist, and must not itself be a symlink. |
+| `service_name` | string | Validated against `^[a-zA-Z0-9@_.-]+$`, must not start with `-`. |
+| `runner_mode` | enum: `"systemd"` \| `"catalina"` | Fixed enum. `systemd` maps to the hardcoded argv `["systemctl", "restart", service_name]`, run once, after swap. `catalina` maps to two hardcoded argv invocations run on either side of the symlink swap: `["catalina.sh", "stop"]` is run *before* swap, against the old (still-current) `CATALINA_HOME`, to stop the old JVM cleanly; `["catalina.sh", "start"]` is run *after* swap, against the newly-swapped `CATALINA_HOME`, to start the new JVM. The new version's `catalina.sh` is never used to stop the old JVM. No free-form command field exists anywhere in this schema. |
+| `artifact` | object | Exactly one of `url` or `local_path` must be set (XOR), plus `version` and `sha256`. See "Artifact rules" below. |
+| `healthcheck` | object | At least one of `http` or `log_pattern`. See "Healthcheck rules" below. |
+| `fatal_log_patterns` | array of string | Bounded literal substrings (not regexes). Max count and max length per pattern are enforced at verify time. Default set (always active): `UnsupportedClassVersionError`, `NoSuchMethodError`, `ClassNotFoundException`, `Address already in use`. A manifest may add more within the bound. |
+| `expires_at` | string (RFC3339, UTC) | Manifest is rejected if the current time is at or past this timestamp. |
+| `signature` | string (base64) | Ed25519 signature over the canonical payload. Excluded from the payload it signs. |
+
+### Artifact rules
+
+```json
+"artifact": {
+  "url": "https://example.test/artifacts/tomcat-10.1.30.tar.gz",
+  "version": "10.1.30",
+  "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}
+```
+
+or, only when the CLI is invoked with `--allow-local-artifact`:
+
+```json
+"artifact": {
+  "local_path": "/var/lib/repin/incoming/tomcat-10.1.30.tar.gz",
+  "version": "10.1.30",
+  "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}
+```
+
+- `version` is required, validated against `^[a-zA-Z0-9._-]+$`, and must not contain `..`. It is used verbatim as the name of the immutable version directory (e.g. `/opt/tomcat/versions/<version>/`), so it must be a safe, single path segment.
+- `url` must be `https://`; `http://` is rejected outright at verify time, before any network call.
+- Up to 5 redirects are followed; every hop must stay `https://` (an HTTPS -> HTTP downgrade on any hop aborts the task). Sensitive request headers (e.g. `Authorization`) are not forwarded across a cross-origin redirect.
+- `local_path` is honored only when `--allow-local-artifact` was passed on the command line; otherwise a manifest containing `local_path` is rejected at `verify` time.
+- `sha256` is checked during staging, before promotion/swap — computed incrementally as the artifact is streamed; on mismatch the partial file is deleted immediately and the task aborts.
+
+### Healthcheck rules
+
+```json
+"healthcheck": {
+  "http": {
+    "url": "http://127.0.0.1:8080/health",
+    "expected_status": 200,
+    "timeout_seconds": 60
+  },
+  "log_pattern": {
+    "path": "/opt/tomcat/versions/10.1.30/logs/catalina.out"
+  }
+}
+```
+
+- `http.url` host must be a loopback address (`127.0.0.1`, `::1`, or `localhost`) — this is enforced to prevent SSRF. Scheme may be `http` or `https` since it targets the local instance.
+- `log_pattern.path` is a fixed, literal file path (no globbing, no shell expansion). At verify time it is resolved with `filepath.EvalSymlinks` and checked for containment in the allowlist, exactly like `symlink_path` and `catalina_base` — a path that resolves outside the allowlist, or escapes it via a symlink, is rejected. For `target == "jdk"`, where no `catalina_base` exists, `log_pattern.path` is still just an ordinary fixed path subject to this same check — it is not derived from or constrained by any Tomcat instance layout.
+
+## Canonicalization rule
+
+The signed payload is produced by marshaling a single fixed Go struct — the manifest's fields in their declared struct order — to compact UTF-8 JSON, with the `signature` field entirely omitted from that struct. This is **the only** canonicalization rule; there is no alternative or fallback form.
+
+Rules that make this deterministic:
+
+- No `map[string]interface{}` (or any map type) appears anywhere in the signed payload path — field order is fixed by the struct definition, not sorted at runtime.
+- No floating-point fields; numeric values that must be exact use integers or strings.
+- All timestamps are UTC RFC3339.
+- The marshaled JSON contains no insignificant whitespace (Go's `json.Marshal` on a struct already produces this compactly).
+- Marshaling uses `json.NewEncoder` with `SetEscapeHTML(false)` explicitly set, so characters like `&`, `<`, `>` inside string fields (e.g. a query parameter in `artifact.url`) are emitted literally rather than escaped to `\u0026` etc. `json.Encoder.Encode` appends a single trailing newline (`\n`); that trailing newline is trimmed before the bytes are fed to the Ed25519 sign/verify functions, so the exact byte sequence signed is the compact JSON object with no trailing newline.
+
+Both the signer and the verifier marshal through the same struct type with the same `SetEscapeHTML(false)` encoder settings and the same newline trimming, so canonicalization is structural and bit-identical for any external signer that follows this document — not a separately implemented key-sorting or whitespace-normalization algorithm that signer and verifier could implement inconsistently.
+
+## Explicit ban on shell strings
+
+No field in this schema is, or is ever converted into, a shell string. `repin-agent` contains no `sh -c` or `bash -c` invocation anywhere. All process execution uses `exec.Command` with a fixed argv slice built from the `runner_mode` enum and the validated `service_name` — never through string concatenation or interpolation of manifest-controlled values into a command line.
