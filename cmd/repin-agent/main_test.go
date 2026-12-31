@@ -1,0 +1,230 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/bwahn/repin/internal/manifest"
+	"github.com/bwahn/repin/pkg/spec"
+)
+
+// signedManifest builds, canonicalizes, and signs a manifest payload for
+// test fixtures, mirroring exactly what deploy/demo/sign.go does for the
+// Docker demo lab, and returns the manifest JSON bytes plus the base64
+// pubkey bytes expected by --pubkey.
+func signedManifest(t *testing.T, payload spec.ManifestPayload) (manifestJSON, pubkeyB64 []byte) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generating keypair: %v", err)
+	}
+	canonical, err := manifest.CanonicalBytes(payload)
+	if err != nil {
+		t.Fatalf("canonicalizing payload: %v", err)
+	}
+	sig := ed25519.Sign(priv, canonical)
+	m := spec.Manifest{ManifestPayload: payload, Signature: base64.StdEncoding.EncodeToString(sig)}
+	out, err := json.Marshal(m)
+	if err != nil {
+		t.Fatalf("marshaling manifest: %v", err)
+	}
+	return out, []byte(base64.StdEncoding.EncodeToString(pub))
+}
+
+func writeFile(t *testing.T, path string, data []byte) {
+	t.Helper()
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatalf("writing %s: %v", path, err)
+	}
+}
+
+func basePayload(dir string) spec.ManifestPayload {
+	return spec.ManifestPayload{
+		TaskID:      "task-001",
+		Target:      spec.TargetJDK,
+		SymlinkPath: filepath.Join(dir, "java", "current"),
+		ServiceName: "repin-demo",
+		RunnerMode:  spec.RunnerModeSystemd,
+		Artifact: spec.ArtifactSpec{
+			Version: "21.0.1",
+			URL:     "https://example.test/artifacts/jdk-21.0.1.tar.gz",
+			SHA256:  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		},
+		Healthcheck: spec.HealthcheckSpec{
+			HTTP: &spec.HTTPHealthcheck{URL: "http://127.0.0.1:19999/health", ExpectedStatus: 200, TimeoutSeconds: 5},
+		},
+		ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+	}
+}
+
+func TestScanProducesValidJSON(t *testing.T) {
+	procRoot := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"scan", "--proc-root", procRoot, "--state-dir", t.TempDir()}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("scan exit code = %d, stderr = %s", code, stderr.String())
+	}
+	var out map[string]interface{}
+	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+		t.Fatalf("scan output is not valid JSON: %v\noutput: %s", err, stdout.String())
+	}
+}
+
+func TestVerifyAcceptsValidAndRejectsTamperedOrDisabledLocal(t *testing.T) {
+	dir := t.TempDir()
+
+	t.Run("valid", func(t *testing.T) {
+		manifestJSON, pubB64 := signedManifest(t, basePayload(dir))
+		mPath := filepath.Join(dir, "valid.json")
+		pPath := filepath.Join(dir, "valid.pub")
+		writeFile(t, mPath, manifestJSON)
+		writeFile(t, pPath, pubB64)
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"verify", "--manifest", mPath, "--pubkey", pPath, "--allow-path", dir}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("verify exit code = %d, stderr = %s", code, stderr.String())
+		}
+	})
+
+	t.Run("tampered", func(t *testing.T) {
+		manifestJSON, pubB64 := signedManifest(t, basePayload(dir))
+		var m map[string]interface{}
+		if err := json.Unmarshal(manifestJSON, &m); err != nil {
+			t.Fatal(err)
+		}
+		m["task_id"] = "task-tampered"
+		tampered, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mPath := filepath.Join(dir, "tampered.json")
+		pPath := filepath.Join(dir, "tampered.pub")
+		writeFile(t, mPath, tampered)
+		writeFile(t, pPath, pubB64)
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"verify", "--manifest", mPath, "--pubkey", pPath, "--allow-path", dir}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("tampered verify exit code = %d, want 1", code)
+		}
+	})
+
+	t.Run("local_path disabled by default", func(t *testing.T) {
+		payload := basePayload(dir)
+		payload.Artifact = spec.ArtifactSpec{Version: "21.0.1", LocalPath: "/var/lib/repin/incoming/jdk.tar.gz", SHA256: payload.Artifact.SHA256}
+		manifestJSON, pubB64 := signedManifest(t, payload)
+		mPath := filepath.Join(dir, "local.json")
+		pPath := filepath.Join(dir, "local.pub")
+		writeFile(t, mPath, manifestJSON)
+		writeFile(t, pPath, pubB64)
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"verify", "--manifest", mPath, "--pubkey", pPath, "--allow-path", dir}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("local_path-without-flag verify exit code = %d, want 1", code)
+		}
+	})
+}
+
+func TestApplyRefusesUnmanagedTargetSymlinkUntouched(t *testing.T) {
+	dir := t.TempDir()
+	payload := basePayload(dir)
+	payload.Target = spec.TargetTomcat
+	payload.SymlinkPath = filepath.Join(dir, "tomcat", "current")
+	payload.CatalinaBase = filepath.Join(dir, "tomcat", "base")
+
+	// CATALINA_HOME is an ordinary directory, not a symlink: UNMANAGED.
+	if err := os.MkdirAll(payload.SymlinkPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(payload.CatalinaBase, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	manifestJSON, pubB64 := signedManifest(t, payload)
+	mPath := filepath.Join(dir, "manifest.json")
+	pPath := filepath.Join(dir, "key.pub")
+	writeFile(t, mPath, manifestJSON)
+	writeFile(t, pPath, pubB64)
+
+	var stdout, stderr bytes.Buffer
+	code := runApply(context.Background(), []string{
+		"--manifest", mPath,
+		"--pubkey", pPath,
+		"--state-dir", filepath.Join(dir, "state"),
+		"--allow-path", dir,
+	}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("apply on UNMANAGED target exit code = %d, want 1; stderr = %s", code, stderr.String())
+	}
+	fi, err := os.Lstat(payload.SymlinkPath)
+	if err != nil {
+		t.Fatalf("symlink_path missing after refused apply: %v", err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("symlink_path mutated into a symlink by a refused apply")
+	}
+}
+
+func TestApplyNoopWhenAlreadyAtVersion(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := basePayload(dir)
+	payload.SymlinkPath = filepath.Join(dir, "java", "current")
+
+	versionDir := filepath.Join(dir, "java", "versions", payload.Artifact.Version)
+	if err := os.MkdirAll(versionDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(payload.SymlinkPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(versionDir, payload.SymlinkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	stateDir := filepath.Join(dir, "state")
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	manifestJSON, pubB64 := signedManifest(t, payload)
+	mPath := filepath.Join(dir, "manifest.json")
+	pPath := filepath.Join(dir, "key.pub")
+	writeFile(t, mPath, manifestJSON)
+	writeFile(t, pPath, pubB64)
+
+	var stdout, stderr bytes.Buffer
+	code := runApply(context.Background(), []string{
+		"--manifest", mPath,
+		"--pubkey", pPath,
+		"--state-dir", stateDir,
+		"--allow-path", dir,
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("noop apply exit code = %d, want 0; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestRollbackUnknownSnapshotFails(t *testing.T) {
+	dir := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	code := runRollback(context.Background(), []string{
+		"--state-dir", dir,
+		"--snapshot-id", "does-not-exist",
+	}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("rollback of unknown snapshot exit code = %d, want 1; stderr = %s", code, stderr.String())
+	}
+}

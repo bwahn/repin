@@ -6,3 +6,5 @@ dist/
 *.pem
 deploy/demo/work/
 .DS_Store
+
+/repin-agent
