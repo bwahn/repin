@@ -124,6 +124,59 @@ finished:
 make demo-down
 ```
 
+## Architecture and E2E Flow
+
+### Docker E2E Topology
+
+```mermaid
+flowchart LR
+    subgraph workstation[Operator Workstation]
+        signer[deploy/demo/sign.go]
+        key[(demo.key private)]
+        pub[(demo.pub public)]
+        manifest[manifest.json]
+    end
+
+    subgraph host[Target Host]
+        agent[repin-agent CLI]
+        state[(/var/lib/repin state dir)]
+        subgraph managed[tomcat-managed : 8081]
+            mhome[CATALINA_HOME symlink]
+            mbase[CATALINA_BASE]
+        end
+        subgraph unmanaged[tomcat-unmanaged : 8082]
+            uhome[CATALINA_HOME == CATALINA_BASE]
+        end
+    end
+
+    key --> signer
+    signer --> manifest
+    pub -.ships to.-> agent
+    manifest -.ships to.-> agent
+    agent -- scan/verify/apply/rollback --> managed
+    agent -- scan only, report UNMANAGED --> unmanaged
+    agent --> state
+```
+
+### Tomcat Patch Swap and Rollback Flow
+
+```mermaid
+flowchart TD
+    scan[scan: classify MANAGED vs UNMANAGED] --> verify[verify: Ed25519 signature, expires_at, SHA-256]
+    verify -- invalid --> fail1[exit 1: nothing mutated]
+    verify -- valid --> lock[flock state dir]
+    lock --> stop[stop Tomcat]
+    stop -- stop_failed --> critical[exit 3: manual intervention]
+    stop -- ok --> swap[temp symlink + os.Rename atomic swap]
+    swap -- swap_failed --> critical
+    swap -- ok --> start[start Tomcat on new target]
+    start --> health[healthcheck: loopback probe + log scan]
+    health -- healthy --> done[exit 0: success]
+    health -- timeout or fatal pattern --> rollback[auto-rollback to previous symlink]
+    rollback -- healthy --> degraded[exit 2: rolled back successfully]
+    rollback -- rollback_failed --> critical
+```
+
 ## Further Reading
 
 - [Architecture](docs/architecture.md)
