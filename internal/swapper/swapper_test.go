@@ -1,0 +1,471 @@
+package swapper
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/bwahn/repin/internal/health"
+	"github.com/bwahn/repin/pkg/spec"
+)
+
+type fakeRunner struct {
+	stopErr      error
+	startErr     error
+	startErrOnce bool // if set, startErr only fires on the first Start call
+	stopCalls    []RunnerEnv
+	startCalls   []RunnerEnv
+}
+
+func (f *fakeRunner) Stop(ctx context.Context, env RunnerEnv) error {
+	f.stopCalls = append(f.stopCalls, env)
+	return f.stopErr
+}
+
+func (f *fakeRunner) Start(ctx context.Context, env RunnerEnv) error {
+	f.startCalls = append(f.startCalls, env)
+	if f.startErrOnce && len(f.startCalls) > 1 {
+		return nil
+	}
+	return f.startErr
+}
+
+type fakeHealth struct {
+	results []health.Result
+	calls   int
+}
+
+func (f *fakeHealth) Check(ctx context.Context, hc spec.HealthcheckSpec, fatalPatterns []string, offset int64, opts health.Options) health.Result {
+	i := f.calls
+	if i >= len(f.results) {
+		i = len(f.results) - 1
+	}
+	f.calls++
+	return f.results[i]
+}
+
+// testEnv builds an allowlisted app root with a "current" symlink pointing
+// at v1, plus a sibling state dir, resolved through EvalSymlinks so macOS's
+// /var -> /private/var symlink doesn't break containment checks.
+type testEnv struct {
+	root, appRoot, stateDir, v1, v2, symlinkPath string
+}
+
+func newTestEnv(t *testing.T) testEnv {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	appRoot := filepath.Join(root, "app")
+	stateDir := filepath.Join(root, "state")
+	v1 := filepath.Join(appRoot, "versions", "v1")
+	v2 := filepath.Join(appRoot, "versions", "v2")
+	for _, d := range []string{v1, v2, stateDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	symlinkPath := filepath.Join(appRoot, "current")
+	if err := os.Symlink(v1, symlinkPath); err != nil {
+		t.Fatal(err)
+	}
+	return testEnv{root: root, appRoot: appRoot, stateDir: stateDir, v1: v1, v2: v2, symlinkPath: symlinkPath}
+}
+
+func (e testEnv) deps(runner Runner, hc HealthChecker) Dependencies {
+	return Dependencies{
+		StateDir:   e.stateDir,
+		AllowPaths: []string{e.appRoot},
+		Runner:     runner,
+		Health:     hc,
+		Clock:      func() time.Time { return time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC) },
+	}
+}
+
+func (e testEnv) applyRequest() ApplyRequest {
+	return ApplyRequest{
+		TaskID:        "task-1",
+		Target:        spec.TargetTomcat,
+		SymlinkPath:   e.symlinkPath,
+		CatalinaBase:  e.appRoot,
+		ServiceName:   "tomcat",
+		RunnerMode:    spec.RunnerModeSystemd,
+		NewVersionDir: e.v2,
+		ManifestRaw:   []byte(`{}`),
+		HealthTimeout: time.Second,
+		LogPath:       filepath.Join(e.appRoot, "catalina.out"),
+	}
+}
+
+func readStateFile(t *testing.T, stateDir string) spec.StateFile {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(stateDir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st spec.StateFile
+	if err := json.Unmarshal(b, &st); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func TestApplyHappyPath(t *testing.T) {
+	env := newTestEnv(t)
+	runner := &fakeRunner{}
+	hc := &fakeHealth{results: []health.Result{{Status: health.StatusHealthy}}}
+	deps := env.deps(runner, hc)
+
+	res := Apply(context.Background(), env.applyRequest(), deps)
+	if res.ExitCode != spec.ExitSuccess {
+		t.Fatalf("exit code = %d, want 0: %+v", res.ExitCode, res)
+	}
+	target, err := os.Readlink(env.symlinkPath)
+	if err != nil || target != env.v2 {
+		t.Fatalf("symlink target = %q, err=%v, want %q", target, err, env.v2)
+	}
+	st := readStateFile(t, env.stateDir)
+	if st.InProgress != nil {
+		t.Fatalf("in_progress left set: %+v", st.InProgress)
+	}
+	if st.LastSuccessfulTaskID != "task-1" {
+		t.Fatalf("last_successful_task_id = %q", st.LastSuccessfulTaskID)
+	}
+
+	snapDir := filepath.Join(env.stateDir, "snapshots", st.ActiveSnapshotID)
+	meta, err := readMetadata(filepath.Join(snapDir, "metadata.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.PreviousTargetPath != env.v1 {
+		t.Fatalf("previous_target_path = %q, want %q", meta.PreviousTargetPath, env.v1)
+	}
+}
+
+func TestApplyLockContention(t *testing.T) {
+	env := newTestEnv(t)
+	lockPath := filepath.Join(env.stateDir, "lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &fakeRunner{}
+	deps := env.deps(runner, &fakeHealth{})
+	res := Apply(context.Background(), env.applyRequest(), deps)
+	if res.ExitCode != spec.ExitValidationOrRefused {
+		t.Fatalf("exit code = %d, want 1: %+v", res.ExitCode, res)
+	}
+	if len(runner.stopCalls) != 0 || len(runner.startCalls) != 0 {
+		t.Fatalf("runner called under lock contention: %+v", runner)
+	}
+}
+
+func TestApplyStaleInProgress(t *testing.T) {
+	env := newTestEnv(t)
+	st := spec.StateFile{InProgress: &spec.InProgressMarker{TaskID: "old-task", Phase: phaseSwap}}
+	if err := atomicWriteJSON(filepath.Join(env.stateDir, "state.json"), st); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &fakeRunner{}
+	deps := env.deps(runner, &fakeHealth{})
+	res := Apply(context.Background(), env.applyRequest(), deps)
+	if res.ExitCode != spec.ExitValidationOrRefused {
+		t.Fatalf("exit code = %d, want 1: %+v", res.ExitCode, res)
+	}
+	if len(runner.stopCalls) != 0 {
+		t.Fatalf("runner.Stop called despite stale in_progress: %+v", runner.stopCalls)
+	}
+}
+
+func TestApplyNonSymlinkOutsideAllowlist(t *testing.T) {
+	env := newTestEnv(t)
+
+	t.Run("not a symlink", func(t *testing.T) {
+		req := env.applyRequest()
+		plainDir := filepath.Join(env.appRoot, "current-plain")
+		if err := os.MkdirAll(plainDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		req.SymlinkPath = plainDir
+		runner := &fakeRunner{}
+		res := Apply(context.Background(), req, env.deps(runner, &fakeHealth{}))
+		if res.ExitCode != spec.ExitValidationOrRefused {
+			t.Fatalf("exit code = %d, want 1: %+v", res.ExitCode, res)
+		}
+		if len(runner.stopCalls) != 0 {
+			t.Fatal("runner called for non-symlink target")
+		}
+	})
+
+	t.Run("outside allowlist", func(t *testing.T) {
+		outside := t.TempDir()
+		req := env.applyRequest()
+		req.NewVersionDir = outside
+		runner := &fakeRunner{}
+		res := Apply(context.Background(), req, env.deps(runner, &fakeHealth{}))
+		if res.ExitCode != spec.ExitValidationOrRefused {
+			t.Fatalf("exit code = %d, want 1: %+v", res.ExitCode, res)
+		}
+		if len(runner.stopCalls) != 0 {
+			t.Fatal("runner called for out-of-allowlist target")
+		}
+	})
+}
+
+func TestApplyStopFailure(t *testing.T) {
+	env := newTestEnv(t)
+	runner := &fakeRunner{stopErr: errors.New("stop boom")}
+	deps := env.deps(runner, &fakeHealth{})
+
+	res := Apply(context.Background(), env.applyRequest(), deps)
+	if res.ExitCode != spec.ExitCriticalFailure {
+		t.Fatalf("exit code = %d, want 3: %+v", res.ExitCode, res)
+	}
+	target, err := os.Readlink(env.symlinkPath)
+	if err != nil || target != env.v1 {
+		t.Fatalf("symlink changed on stop failure: target=%q err=%v", target, err)
+	}
+	st := readStateFile(t, env.stateDir)
+	if st.InProgress == nil || st.InProgress.Phase != phaseStopFailed {
+		t.Fatalf("in_progress = %+v, want phase %q", st.InProgress, phaseStopFailed)
+	}
+	if len(runner.startCalls) != 0 {
+		t.Fatal("start called after stop failure")
+	}
+}
+
+func TestApplyStartFailureAutoRollback(t *testing.T) {
+	env := newTestEnv(t)
+	runner := &fakeRunner{startErr: errors.New("start boom"), startErrOnce: true}
+	hc := &fakeHealth{results: []health.Result{{Status: health.StatusHealthy}}}
+	deps := env.deps(runner, hc)
+
+	if err := atomicWriteJSON(filepath.Join(env.stateDir, "state.json"), spec.StateFile{LastSuccessfulTaskID: "task-0", ActiveSnapshotID: "prev-snap"}); err != nil {
+		t.Fatal(err)
+	}
+
+	res := Apply(context.Background(), env.applyRequest(), deps)
+	if res.ExitCode != spec.ExitRolledBack {
+		t.Fatalf("exit code = %d, want 2: %+v", res.ExitCode, res)
+	}
+	target, err := os.Readlink(env.symlinkPath)
+	if err != nil || target != env.v1 {
+		t.Fatalf("symlink not restored: target=%q err=%v", target, err)
+	}
+	st := readStateFile(t, env.stateDir)
+	if st.InProgress != nil {
+		t.Fatalf("in_progress left set: %+v", st.InProgress)
+	}
+	if st.LastSuccessfulTaskID != "task-0" || st.ActiveSnapshotID != "prev-snap" {
+		t.Fatalf("state mutated on failed apply: %+v", st)
+	}
+	if len(runner.startCalls) != 2 {
+		t.Fatalf("start calls = %d, want 2 (failed forward start + rollback restart)", len(runner.startCalls))
+	}
+}
+
+func TestApplyHealthFailureAutoRollback(t *testing.T) {
+	env := newTestEnv(t)
+	runner := &fakeRunner{}
+	hc := &fakeHealth{results: []health.Result{
+		{Status: health.StatusFatal, MatchedPattern: "UnsupportedClassVersionError"},
+		{Status: health.StatusHealthy},
+	}}
+	deps := env.deps(runner, hc)
+	if err := atomicWriteJSON(filepath.Join(env.stateDir, "state.json"), spec.StateFile{LastSuccessfulTaskID: "task-0", ActiveSnapshotID: "prev-snap"}); err != nil {
+		t.Fatal(err)
+	}
+
+	res := Apply(context.Background(), env.applyRequest(), deps)
+	if res.ExitCode != spec.ExitRolledBack {
+		t.Fatalf("exit code = %d, want 2: %+v", res.ExitCode, res)
+	}
+	target, err := os.Readlink(env.symlinkPath)
+	if err != nil || target != env.v1 {
+		t.Fatalf("symlink not restored: target=%q err=%v", target, err)
+	}
+	st := readStateFile(t, env.stateDir)
+	if st.InProgress != nil {
+		t.Fatalf("in_progress left set: %+v", st.InProgress)
+	}
+	if st.LastSuccessfulTaskID != "task-0" || st.ActiveSnapshotID != "prev-snap" {
+		t.Fatalf("last_successful/active snapshot not preserved: %+v", st)
+	}
+	if len(runner.startCalls) != 2 {
+		t.Fatalf("start calls = %d, want 2 (forward + rollback)", len(runner.startCalls))
+	}
+}
+
+func TestApplyRollbackHealthFailure(t *testing.T) {
+	env := newTestEnv(t)
+	runner := &fakeRunner{}
+	hc := &fakeHealth{results: []health.Result{
+		{Status: health.StatusFatal},
+		{Status: health.StatusFatal},
+	}}
+	deps := env.deps(runner, hc)
+
+	res := Apply(context.Background(), env.applyRequest(), deps)
+	if res.ExitCode != spec.ExitCriticalFailure {
+		t.Fatalf("exit code = %d, want 3: %+v", res.ExitCode, res)
+	}
+	st := readStateFile(t, env.stateDir)
+	if st.InProgress == nil || st.InProgress.Phase != phaseRollbackFailed {
+		t.Fatalf("in_progress = %+v, want phase %q", st.InProgress, phaseRollbackFailed)
+	}
+}
+
+func rollbackRequest(env testEnv) RollbackRequest {
+	return RollbackRequest{
+		TaskID:        "task-1",
+		Target:        spec.TargetTomcat,
+		SymlinkPath:   env.symlinkPath,
+		CatalinaBase:  env.appRoot,
+		ServiceName:   "tomcat",
+		RunnerMode:    spec.RunnerModeSystemd,
+		HealthTimeout: time.Second,
+		LogPath:       filepath.Join(env.appRoot, "catalina.out"),
+	}
+}
+
+func writeSnapshot(t *testing.T, env testEnv, snapshotID string, meta spec.SnapshotMetadata) {
+	t.Helper()
+	dir := filepath.Join(env.stateDir, "snapshots", snapshotID)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicWriteJSON(filepath.Join(dir, "metadata.json"), meta); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRollbackNormal(t *testing.T) {
+	env := newTestEnv(t)
+	if err := atomicSymlinkSwap(env.symlinkPath, env.v2); err != nil {
+		t.Fatal(err)
+	}
+	writeSnapshot(t, env, "snap-1", spec.SnapshotMetadata{TaskID: "task-1", PreviousTargetPath: env.v1, ManifestSnapshotPath: "manifest.json"})
+
+	runner := &fakeRunner{}
+	hc := &fakeHealth{results: []health.Result{{Status: health.StatusHealthy}}}
+	deps := env.deps(runner, hc)
+
+	res := Rollback(context.Background(), "snap-1", rollbackRequest(env), deps)
+	if res.ExitCode != spec.ExitSuccess {
+		t.Fatalf("exit code = %d, want 0: %+v", res.ExitCode, res)
+	}
+	target, err := os.Readlink(env.symlinkPath)
+	if err != nil || target != env.v1 {
+		t.Fatalf("symlink = %q, err=%v, want %q", target, err, env.v1)
+	}
+	st := readStateFile(t, env.stateDir)
+	if st.InProgress != nil {
+		t.Fatalf("in_progress left set: %+v", st.InProgress)
+	}
+	if len(runner.startCalls) != 1 {
+		t.Fatalf("start calls = %d, want 1", len(runner.startCalls))
+	}
+}
+
+func TestRollbackIdempotent(t *testing.T) {
+	env := newTestEnv(t)
+	// Symlink already at v1 == previous_target: swap is a no-op.
+	writeSnapshot(t, env, "snap-1", spec.SnapshotMetadata{TaskID: "task-1", PreviousTargetPath: env.v1, ManifestSnapshotPath: "manifest.json"})
+
+	runner := &fakeRunner{}
+	hc := &fakeHealth{results: []health.Result{{Status: health.StatusHealthy}}}
+	deps := env.deps(runner, hc)
+
+	res := Rollback(context.Background(), "snap-1", rollbackRequest(env), deps)
+	if res.ExitCode != spec.ExitSuccess {
+		t.Fatalf("exit code = %d, want 0: %+v", res.ExitCode, res)
+	}
+	target, err := os.Readlink(env.symlinkPath)
+	if err != nil || target != env.v1 {
+		t.Fatalf("symlink changed on idempotent rollback: target=%q err=%v", target, err)
+	}
+	if len(runner.startCalls) != 1 {
+		t.Fatalf("start calls = %d, want 1 (ensure started)", len(runner.startCalls))
+	}
+	st := readStateFile(t, env.stateDir)
+	if st.InProgress != nil {
+		t.Fatalf("in_progress left set: %+v", st.InProgress)
+	}
+}
+
+func TestBuildArgvCatalinaAndSystemd(t *testing.T) {
+	catalinaEnv := RunnerEnv{Mode: spec.RunnerModeCatalina, ServiceName: "tomcat", CatalinaHome: "/opt/tomcat/current", CatalinaBase: "/opt/tomcat/base", JavaHome: "/opt/java/current"}
+	bin, argv, environ, err := BuildArgv(catalinaEnv, "start")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bin != filepath.Join(catalinaEnv.CatalinaHome, "bin", "catalina.sh") {
+		t.Fatalf("bin = %q", bin)
+	}
+	if len(argv) != 1 || argv[0] != "start" {
+		t.Fatalf("argv = %v", argv)
+	}
+	if !containsEnv(environ, "CATALINA_HOME="+catalinaEnv.CatalinaHome) || !containsEnv(environ, "JAVA_HOME="+catalinaEnv.JavaHome) {
+		t.Fatalf("environ missing fixed vars: %v", environ)
+	}
+
+	bin, argv, _, err = BuildArgv(catalinaEnv, "stop")
+	if err != nil || bin == "" || argv[0] != "stop" {
+		t.Fatalf("catalina stop: bin=%q argv=%v err=%v", bin, argv, err)
+	}
+
+	systemdEnv := RunnerEnv{Mode: spec.RunnerModeSystemd, ServiceName: "tomcat"}
+	bin, argv, _, err = BuildArgv(systemdEnv, "stop")
+	if err != nil || bin != "" {
+		t.Fatalf("systemd stop should be a no-op: bin=%q err=%v", bin, err)
+	}
+	bin, argv, _, err = BuildArgv(systemdEnv, "start")
+	if err != nil || bin != "systemctl" || len(argv) != 2 || argv[0] != "restart" || argv[1] != "tomcat" {
+		t.Fatalf("systemd start: bin=%q argv=%v err=%v", bin, argv, err)
+	}
+
+	for _, bad := range []string{"-rf", ""} {
+		if _, _, _, err := BuildArgv(RunnerEnv{Mode: spec.RunnerModeSystemd, ServiceName: bad}, "start"); err == nil {
+			t.Fatalf("service name %q should be rejected", bad)
+		}
+	}
+}
+
+func containsEnv(environ []string, kv string) bool {
+	for _, e := range environ {
+		if e == kv {
+			return true
+		}
+	}
+	return false
+}
+
+func TestNoShellInvolved(t *testing.T) {
+	env := RunnerEnv{Mode: spec.RunnerModeCatalina, ServiceName: "tomcat; rm -rf /", CatalinaHome: "/opt/tomcat/current"}
+	if _, _, _, err := BuildArgv(env, "start"); err == nil {
+		t.Fatal("service name with shell metacharacters should be rejected by validateServiceName")
+	}
+	// Sanity: BuildArgv never returns a single joined command string.
+	bin, argv, _, _ := BuildArgv(RunnerEnv{Mode: spec.RunnerModeSystemd, ServiceName: "tomcat"}, "start")
+	if strings.Contains(bin, " ") {
+		t.Fatalf("bin contains a space, suggests shell string: %q", bin)
+	}
+	for _, a := range argv {
+		if strings.ContainsAny(a, ";|&$`") {
+			t.Fatalf("argv element looks shell-escaped rather than a fixed token: %q", a)
+		}
+	}
+}

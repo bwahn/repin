@@ -40,7 +40,14 @@ Because `/var/lib/repin/staging/` and `/opt/{tomcat,java}/versions/` may be diff
 
 ### snapshot (apply only)
 
-Before swapping, records the current symlink target, a copy of the applied manifest, and `metadata.json` (task id, timestamp, previous target) into `/var/lib/repin/snapshots/<timestamp>-<task-id>/`. This is a path *reference* to the previous immutable version directory, not a copy of its contents — the old version directory stays on disk, untouched, as the rollback target.
+Before swapping, records the current symlink target, a copy of the applied manifest, and `metadata.json` into `/var/lib/repin/snapshots/<timestamp>-<task-id>/`. This is a path *reference* to the previous immutable version directory, not a copy of its contents — the old version directory stays on disk, untouched, as the rollback target.
+
+`metadata.json` is written in two steps, because one of its fields (`pre_restart_log_offset`) is not known until later in the `swap` phase:
+
+1. During `snapshot`, before `stop`/swap: `task_id`, `timestamp`, `previous_target_path`, and `manifest_snapshot_path` (the path to the co-located `manifest.json` copy, relative to the snapshot directory) are written, with `pre_restart_log_offset` set to `0` as a placeholder.
+2. During `swap`, step 6 above: once the real offset is captured, `metadata.json` is atomically rewritten (same temp-file → `fsync` → `rename` → `fsync`-containing-directory pattern as `state.json`) with `pre_restart_log_offset` set to its real value, before the restart command runs.
+
+A rollback repeats step 2 against the same `metadata.json` with a freshly-captured offset (see "healthcheck / rollback" below) before restarting the previous version.
 
 ### swap (apply only)
 
@@ -51,13 +58,33 @@ Before swapping, records the current symlink target, a copy of the applied manif
 5. Create the new symlink at a temporary path in the *same directory* as the real symlink (i.e. inside `/opt/tomcat` or `/opt/java`, never crossing into `/var/lib/repin`, which avoids cross-device `EXDEV` rename failures), then `os.Rename` it over `CATALINA_HOME` or `JAVA_HOME`.
 6. Immediately before restarting the service (`catalina.sh start` against the newly-swapped target, or `systemctl restart` for `systemd` mode), record the current byte offset (end of file) of `catalina.out`. Healthcheck log scanning below only examines bytes written after this offset. If the file is later found to have been truncated or rotated, the offset resets to 0.
 
+### Failure before healthcheck: `stop` and `swap` failures
+
+A failure in steps 1–5 above — `flock` contention, a stale `in_progress` marker, path/allowlist validation, or the snapshot write — happens before `in_progress` is ever written (or, for lock/stale-marker, before any new marker is written) and is reported with exit code `1`: nothing was mutated, so there is nothing to roll back.
+
+Once `in_progress` has been written (start of step 2) but *before* the service has been restarted on the new target (steps 3–5: `stop`, the symlink swap itself), any failure is different in kind: the marker now exists, but no healthy end state has been reached, and an automatic rollback is not attempted, because for a `stop` failure nothing has moved yet, and for a `swap` failure attempting another filesystem mutation on top of a just-failed one is not safe to do unattended. Instead:
+
+- The symlink is left exactly as found (unchanged on a `stop` failure; whatever `os.Rename` left it as, old or new, on a `swap` failure — `os.Rename` itself is atomic, so it is never half-written).
+- `in_progress.phase` is updated in place to `"stop_failed"` or `"swap_failed"` and the marker is **not** cleared.
+- The command exits with code `3` (critical failure; manual intervention required), not `1` and not `2`.
+- The operator runs `rollback` explicitly once the underlying issue (e.g. the old process refusing to stop) is resolved.
+
+Exit code `1` is therefore reserved strictly for failures that happen before `stop` is attempted. Exit code `3` covers both this pre-healthcheck failure class and a failed auto-rollback (see below) — both leave `in_progress` set for manual diagnosis.
+
 ### healthcheck / rollback (apply only)
 
 After swap and service restart, poll the configured HTTP healthcheck (loopback-only URL) and/or tail `catalina.out` from the recorded offset for `fatal_log_patterns`, until either the check passes or the configured timeout elapses.
 
-On timeout, on an unreachable/non-matching-status HTTP result past the timeout, or on any fatal log pattern match, the agent automatically rolls back to the snapshot's previous symlink target (same atomic rename mechanism as swap, reversed), updates `state.json`, and exits with code `2`. No external confirmation is required or waited for.
+On timeout, on an unreachable/non-matching-status HTTP result past the timeout, or on any fatal log pattern match — and likewise if the restart command itself (`catalina.sh start` / `systemctl restart`) returns an error — the agent automatically rolls back to the snapshot's previous symlink target (same atomic rename mechanism as swap, reversed). Rollback re-resolves and restarts the previous version and runs the same healthcheck against it before declaring success, since restoring the old symlink is not itself proof that the old version is healthy:
 
-The `state.json` in-progress marker is cleared only once swap (success path) or rollback (failure path) has fully completed — never left dangling mid-transition.
+1. Swap the symlink back to the snapshot's `previous_target` (no-op if it already points there — see "Symlink swap" edge cases).
+2. Capture a **fresh** log offset (`health.CaptureOffset`) immediately before restarting the previous version — the offset recorded for the failed new version is not reused, so the rollback healthcheck never scans bytes written by the version being rolled back from.
+3. Restart the previous version and run the healthcheck.
+4. Only if that healthcheck passes does the agent update `state.json`, clear `in_progress`, and exit `2` (the original `apply` failed, but auto-rollback succeeded). `last_successful_task_id` and `active_snapshot_id` are left pointing at the previous successful task — the failed task never becomes the new "last successful" one.
+
+If any of steps 1–3 themselves fail, or the rollback healthcheck does not pass, `in_progress.phase` is set to `"rollback_failed"`, the marker is left set, and the command exits `3` — manual intervention required, same as a `stop`/`swap` failure above. No external confirmation is required or waited for before *attempting* rollback; only a failed rollback stops short of a clean exit.
+
+The `state.json` in-progress marker is cleared only once swap (success path) or rollback (success path) has fully completed — never left dangling mid-transition, and never cleared on a failed rollback.
 
 ## `/var/lib/repin/` directory layout
 
@@ -131,9 +158,9 @@ A dedicated `internal/masker` package is applied to any locally-read `server.xml
 | Code | Meaning |
 |------|---------|
 | `0` | Success — `scan`/`verify`/`apply`/`rollback` completed with no issue. |
-| `1` | Validation failure or refused action (e.g. UNMANAGED instance, expired manifest, blocked by an in-progress marker) or lock contention. |
-| `2` | `apply` swapped and restarted, the healthcheck failed, and auto-rollback completed successfully. |
-| `3` | Critical failure — rollback itself failed; manual intervention required. State is left as-is in `state.json` for operator diagnosis. |
+| `1` | Validation failure or refused action (e.g. UNMANAGED instance, expired manifest, blocked by an in-progress marker) or lock contention — always *before* `stop` is attempted; nothing was mutated. |
+| `2` | `apply` swapped and restarted, the healthcheck (or the restart command itself) failed, and auto-rollback — including its own healthcheck — completed successfully. |
+| `3` | Critical failure — a `stop`/`swap` failure after `in_progress` was written (`"stop_failed"`/`"swap_failed"`), or a failed auto-rollback/explicit `rollback` (`"rollback_failed"`); manual intervention required. `in_progress` is left set, state is left as-is in `state.json` for operator diagnosis. |
 
 ## TOCTOU note
 
