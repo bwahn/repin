@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test -race
+        run: go test -race ./...
+
+      - name: Static cross-compile (linux/amd64)
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/repin-agent-linux-amd64 ./cmd/repin-agent
+
+      - name: Static cross-compile (linux/arm64)
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /tmp/repin-agent-linux-arm64 ./cmd/repin-agent
+
+      - name: Verify stdlib-only dependencies
+        run: |
+          mods=$(go list -m all | awk '{print $1}' | grep -v '^github.com/bwahn/repin$' || true)
+          if [ -n "$mods" ]; then
+            echo "non-stdlib modules found outside github.com/bwahn/repin:"
+            echo "$mods"
+            exit 1
+          fi

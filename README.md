@@ -1,0 +1,131 @@
+# repin
+
+A zero-SSH, pull-based runtime upgrader for Apache Tomcat and the JDK: a single
+static Go binary (`CGO_ENABLED=0`, stdlib-only) that performs atomic symlink
+upgrades and automatic rollback of Tomcat/JDK layouts.
+
+## Status & Known v0.1 Limitations
+
+repin v0.1 is **experimental**. Validate it in staging before using it against
+production hosts.
+
+- `repin-agent` is a one-shot CLI (`scan`, `verify`, `apply`, `rollback`),
+  invoked by a human or an external scheduler (cron, systemd timer). There is
+  no daemon or background polling loop in v0.1.
+- Out of scope for v0.1: `repin-server` / control plane, web UI, database, OS
+  package patching, web SSH, arbitrary shell execution, LLM SDKs inside the Go
+  agent.
+- repin is not a standalone CVE/backport detector or config-compatibility
+  validator, and it does not include a fleet rollout orchestrator or control
+  plane.
+- The manifest JSON duplicate-key pre-pass is omitted in v0.1.
+- `--allow-local-artifact` defaults to `false`; there is no mTLS client
+  certificate configuration yet.
+- If `stop` fails before a swap, or `swap` fails after `in_progress` is
+  recorded, repin leaves `in_progress` set (`stop_failed` / `swap_failed`) and
+  exits `3` for operator inspection — it does **not** auto-rollback in that
+  case. An explicit `rollback` is required.
+- The allowed-path prod default is `/opt/tomcat`, `/opt/java`,
+  `/var/lib/tomcat` (see [`internal/artifact`](internal/artifact) and
+  [`internal/swapper`](internal/swapper)). Demo/tests may add paths only via
+  an explicit, repeatable `--allow-path` flag — never via an environment
+  variable alone. Every path is resolved with `filepath.EvalSymlinks` before
+  allowlist containment is checked.
+
+## Safety Model
+
+- **Zero shell**: no `sh -c` / `bash -c` / dynamic shell strings anywhere.
+  Subprocesses run via `exec.CommandContext` with fixed argv slices against
+  typed manifests only.
+- **Signed, bounded artifacts**: every manifest is verified for Ed25519
+  signature, `expires_at`, and artifact SHA-256 before staging or switching
+  symlinks.
+- **TOCTOU-safe manifest read**: the manifest is read once into memory and
+  all subsequent decisions operate on that single in-memory copy.
+- **Hardened, same-filesystem tar extraction**: artifacts are extracted
+  with path-traversal and symlink-escape checks, staged on the same
+  filesystem as the target (`EXDEV`-safe) so the final swap is a same-FS
+  rename.
+- **Atomic swap**: a temp symlink plus `os.Rename` swaps the runtime
+  pointer; a non-blocking `flock` is held for the duration of `apply` /
+  `rollback` and is never explicitly unlinked.
+- **Automatic rollback**: on healthcheck timeout, or a fatal log pattern
+  (`UnsupportedClassVersionError`, `NoSuchMethodError`,
+  `ClassNotFoundException`, `Address already in use`), repin rolls back to
+  the previous symlink target without waiting for external control.
+- **Secret masking**: secrets in `server.xml`, `context.xml`, `setenv.sh`,
+  and `*.properties` are masked (`[REDACTED]`) before being logged or
+  printed. repin never reads private keys or certificate contents.
+- **UNMANAGED is report-only**: if `CATALINA_HOME`/`CATALINA_BASE` are not
+  cleanly separated, the instance is classified `UNMANAGED`; `apply` and
+  `rollback` refuse immediately, with no partial action taken.
+
+## Build from Source
+
+```sh
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" ./cmd/repin-agent
+```
+
+## CLI Reference
+
+| Command | Key flags |
+|---|---|
+| `scan` | `--proc-root`, `--state-dir`, `--allow-path` (repeatable, demo/tests only) |
+| `verify` | `--manifest`, `--pubkey` (required), `--allow-local-artifact`, `--allow-path` |
+| `apply` | `--manifest`, `--pubkey` (required), `--allow-local-artifact`, `--state-dir`, `--allow-path` |
+| `rollback` | `--state-dir`, `--allow-path` |
+
+`--pubkey` points to a file containing the standard base64 (`encoding/base64`,
+`StdEncoding`) encoding of a raw 32-byte Ed25519 public key. A signed
+manifest's `signature` field uses the same encoding of the raw 64-byte
+Ed25519 signature.
+
+### Exit Codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Success — `scan`/`verify`/`apply`/`rollback` completed with no issue. |
+| `1` | Validation failure or refused action (UNMANAGED instance, expired manifest, blocked by an in-progress marker) or lock contention — always before `stop` is attempted; nothing was mutated. |
+| `2` | `apply` swapped and restarted, the healthcheck (or restart itself) failed, and auto-rollback — including its own healthcheck — completed successfully. |
+| `3` | Critical failure: a `stop`/`swap` failure after `in_progress` was written (`stop_failed`/`swap_failed`), or a failed auto-rollback/explicit `rollback` (`rollback_failed`). Manual intervention required; state is left as-is for operator diagnosis. |
+
+## Quick Start: Docker Demo
+
+```sh
+make demo-up
+```
+
+This builds and starts two Tomcat containers:
+
+- `tomcat-managed` (port `127.0.0.1:8081`) — `CATALINA_HOME` is a symlink
+  distinct from `CATALINA_BASE`, both inside the allowlist: a MANAGED
+  layout that `apply`/`rollback` will act on.
+- `tomcat-unmanaged` (port `127.0.0.1:8082`) — `CATALINA_HOME ==
+  CATALINA_BASE`: an UNMANAGED layout that `scan` reports but `apply`/
+  `rollback` refuse to touch.
+
+Generate a demo signing key and sign a manifest with the standalone helper
+(`//go:build ignore`, never compiled into `repin-agent`):
+
+```sh
+go run deploy/demo/sign.go keygen demo.key demo.pub
+go run deploy/demo/sign.go sign demo.key payload.json manifest.json
+```
+
+**Never copy the private key (`demo.key`) onto a target host.** It exists
+only to sign manifests from your workstation/CI; only the public key
+(`demo.pub`) and the signed manifest should reach a target.
+
+Then run `scan` / `verify` / `apply` / `rollback` against the demo containers
+with `--allow-path` pointed at the demo layout, and tear the lab down when
+finished:
+
+```sh
+make demo-down
+```
+
+## Further Reading
+
+- [Architecture](docs/architecture.md)
+- [Manifest Schema](docs/manifest-schema.md)
+- [LICENSE](LICENSE) (Apache-2.0)
