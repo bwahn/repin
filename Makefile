@@ -1,4 +1,4 @@
-.PHONY: build test test-race vet lint demo-up demo-down
+.PHONY: build test test-race vet lint demo-up demo-down demo-walkthrough
 
 build:
 	CGO_ENABLED=0 go build -o bin/repin-agent ./cmd/repin-agent
@@ -25,3 +25,6 @@ demo-up:
 
 demo-down:
 	docker compose -f deploy/demo/docker-compose.yml down
+
+demo-walkthrough:
+	bash deploy/demo/walkthrough.sh

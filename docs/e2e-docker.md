@@ -2,6 +2,11 @@
 
 `repin-demo-tomcat-managed` (`:8081`, health endpoint `/health`)와 `repin-demo-tomcat-unmanaged` (`:8082`)를 사용해 `repin-agent`의 스캔, 검증, 원자적 스왑, 롤백 시나리오를 로컬에서 재현하는 가이드입니다.
 
+아래 수동 단계를 그대로 자동화한 스크립트도 있습니다: `make demo-walkthrough`
+(`deploy/demo/walkthrough.sh`). 랩 재기동부터 빌드/키생성/픽스처/매니페스트
+작성, scan/apply/rollback 시나리오까지 한 번에 실행하고 각 단계의 exit code를
+narrate합니다.
+
 ## Prerequisites
 
 - Docker / Docker Compose
@@ -28,8 +33,13 @@ docker compose -f deploy/demo/docker-compose.yml ps
 (`/opt/tomcat/current`, 심볼릭 링크)과 `CATALINA_BASE`(`/var/lib/tomcat/app-a`, 정적
 디렉터리)가 분리된 MANAGED 레이아웃이고, `tomcat-unmanaged`는 둘이 같은 디렉터리를
 가리키는 UNMANAGED 레이아웃입니다. 둘 다 production 기본 allowlist(`/opt/tomcat`,
-`/opt/java`, `/var/lib/tomcat`) 안에 있으므로, 이 가이드에서는 `--allow-path`를 별도로
-넘기지 않습니다.
+`/opt/java`, `/var/lib/tomcat`) 안에 있습니다.
+
+`scan`/`verify`는 `--allow-path`를 생략하면 `internal/manifest`가 위 allowlist를
+기본값으로 적용하지만, `apply`/`verify`가 호출하는 `internal/artifact.Stage`는
+호출자가 넘긴 allowlist 외엔 기본값이 없어 그냥 두면 스테이징이 거부됩니다.
+따라서 이 가이드의 `apply`/`rollback` 예제는 모두 `--allow-path`를 세 번
+명시적으로 넘깁니다.
 
 ---
 
@@ -175,7 +185,8 @@ docker compose -f deploy/demo/docker-compose.yml exec tomcat-managed \
     --manifest /var/lib/repin/manifest.json \
     --pubkey /var/lib/repin/demo.pub \
     --allow-local-artifact \
-    --java-home /opt/java/current
+    --java-home /opt/java/current \
+    --allow-path /opt/tomcat --allow-path /opt/java --allow-path /var/lib/tomcat
 ```
 
 내부적으로 `catalina.sh stop`(스왑 전, 구 버전) → 심볼릭 링크 원자적 swap
@@ -205,10 +216,17 @@ docker compose -f deploy/demo/docker-compose.yml exec tomcat-managed \
 
 ```bash
 docker compose -f deploy/demo/docker-compose.yml exec tomcat-managed \
-  repin-agent rollback --java-home /opt/java/current
+  repin-agent rollback --java-home /opt/java/current \
+    --allow-path /opt/tomcat --allow-path /opt/java --allow-path /var/lib/tomcat
 ```
 
 `--snapshot-id`를 생략하면 `state.json`에 기록된 활성 스냅샷으로 롤백합니다.
+
+**Known issue**: 이 데모 환경에서는 `apply` 직후 `rollback`을 실행하면
+재현성 있게 `exit=3`(`rollback_failed`)이 납니다. `catalina.out`을 보면 이전
+JVM이 포트(8080/8005)를 아직 내리기 전에 새 프로세스가 같은 포트에 바인드를
+시도해 `Address already in use`가 발생합니다 — `internal/swapper`의 rollback
+stop/start 순서 문제로 추정되며, 아직 원인 조사·수정 전입니다.
 
 ---
 
