@@ -11,7 +11,7 @@ func TestFor(t *testing.T) {
 		{"tomcat", TargetTomcat, false},
 		{"empty", "", true},
 		{"nginx", TargetNginx, false},
-		{"apache", "apache", true},
+		{"apache", TargetApache, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -160,6 +160,87 @@ func TestNginxArgBuilders(t *testing.T) {
 	}
 	if err := ValidateSystemdUnit("repin-demo-nginx.service"); err != nil {
 		t.Fatalf("ValidateSystemdUnit: unexpected error: %v", err)
+	}
+}
+
+func TestApacheDefaultAllowPaths(t *testing.T) {
+	want := []string{"/opt/apache", "/var/lib/apache", "/var/log/apache"}
+
+	got, err := DefaultAllowPaths(TargetApache)
+	if err != nil {
+		t.Fatalf("DefaultAllowPaths(apache): unexpected error: %v", err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("DefaultAllowPaths = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("DefaultAllowPaths = %v, want %v", got, want)
+		}
+	}
+
+	// Mutating the returned slice must not affect subsequent calls
+	// (isolation from the backing array, same clone pattern as tomcat/nginx).
+	got[0] = "/tmp/mutated"
+	again, err := DefaultAllowPaths(TargetApache)
+	if err != nil {
+		t.Fatalf("DefaultAllowPaths(apache): unexpected error: %v", err)
+	}
+	if again[0] != "/opt/apache" {
+		t.Fatalf("mutating a previously returned slice leaked into a later call: got %q", again[0])
+	}
+}
+
+func TestApacheArgBuilders(t *testing.T) {
+	t.Run("preflight args", func(t *testing.T) {
+		argv, err := ApachePreflightArgs("/opt/apache/current", "/etc/httpd/httpd.conf")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := []string{"-d", "/opt/apache/current", "-f", "/etc/httpd/httpd.conf", "-t"}
+		if !equalSlices(argv, want) {
+			t.Fatalf("argv = %v, want %v", argv, want)
+		}
+	})
+	t.Run("stop args", func(t *testing.T) {
+		argv, err := ApacheStopArgs("/opt/apache/current", "/etc/httpd/httpd.conf")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := []string{"-d", "/opt/apache/current", "-f", "/etc/httpd/httpd.conf", "-k", "stop"}
+		if !equalSlices(argv, want) {
+			t.Fatalf("argv = %v, want %v", argv, want)
+		}
+	})
+	t.Run("start args", func(t *testing.T) {
+		argv, err := ApacheStartArgs("/opt/apache/current", "/etc/httpd/httpd.conf")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := []string{"-d", "/opt/apache/current", "-f", "/etc/httpd/httpd.conf", "-k", "start"}
+		if !equalSlices(argv, want) {
+			t.Fatalf("argv = %v, want %v", argv, want)
+		}
+	})
+	t.Run("systemd args", func(t *testing.T) {
+		argv, err := SystemdArgs("stop", "repin-demo-apache.service")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := []string{"stop", "repin-demo-apache.service"}
+		if !equalSlices(argv, want) {
+			t.Fatalf("argv = %v, want %v", argv, want)
+		}
+	})
+
+	badPaths := []string{"", "-rf", "relative/path", "/has\x00nul"}
+	for _, p := range badPaths {
+		if _, err := ApachePreflightArgs(p, "/etc/httpd/httpd.conf"); err == nil {
+			t.Fatalf("ApachePreflightArgs(serverRoot=%q): expected error, got nil", p)
+		}
+		if _, err := ApachePreflightArgs("/opt/apache/current", p); err == nil {
+			t.Fatalf("ApachePreflightArgs(conf=%q): expected error, got nil", p)
+		}
 	}
 }
 

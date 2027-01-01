@@ -71,8 +71,11 @@ type Options struct {
 // defaults rather than tomcat's paths.
 func defaultAllowPathsForTarget(t spec.TargetKind) []string {
 	at := adapter.TargetTomcat
-	if t == spec.TargetNginx {
+	switch t {
+	case spec.TargetNginx:
 		at = adapter.TargetNginx
+	case spec.TargetApache:
+		at = adapter.TargetApache
 	}
 	paths, err := adapter.DefaultAllowPaths(at)
 	if err != nil {
@@ -111,6 +114,8 @@ var canonicalTopLevelKeys = map[string]bool{
 	"runner_mode":        true,
 	"nginx_prefix":       true,
 	"nginx_conf":         true,
+	"apache_server_root": true,
+	"apache_conf":        true,
 	"systemd_unit":       true,
 	"artifact":           true,
 	"healthcheck":        true,
@@ -278,9 +283,9 @@ func validatePayload(p *spec.ManifestPayload, o Options) error {
 	}
 
 	switch p.Target {
-	case spec.TargetTomcat, spec.TargetJDK, spec.TargetNginx:
+	case spec.TargetTomcat, spec.TargetJDK, spec.TargetNginx, spec.TargetApache:
 	default:
-		return fmt.Errorf("manifest: target %q must be %q, %q, or %q", p.Target, spec.TargetTomcat, spec.TargetJDK, spec.TargetNginx)
+		return fmt.Errorf("manifest: target %q must be %q, %q, %q, or %q", p.Target, spec.TargetTomcat, spec.TargetJDK, spec.TargetNginx, spec.TargetApache)
 	}
 
 	allowPaths := o.AllowPaths
@@ -307,6 +312,9 @@ func validatePayload(p *spec.ManifestPayload, o Options) error {
 		if p.NginxPrefix != "" || p.NginxConf != "" || p.SystemdUnit != "" {
 			return errors.New(`manifest: nginx_prefix, nginx_conf, and systemd_unit must be omitted when target is "tomcat"`)
 		}
+		if p.ApacheServerRoot != "" || p.ApacheConf != "" {
+			return errors.New(`manifest: apache_server_root and apache_conf must be omitted when target is "tomcat"`)
+		}
 	case spec.TargetJDK:
 		if p.CatalinaBase != "" {
 			return errors.New(`manifest: catalina_base must be omitted when target is "jdk"`)
@@ -314,11 +322,27 @@ func validatePayload(p *spec.ManifestPayload, o Options) error {
 		if p.NginxPrefix != "" || p.NginxConf != "" || p.SystemdUnit != "" {
 			return errors.New(`manifest: nginx_prefix, nginx_conf, and systemd_unit must be omitted when target is "jdk"`)
 		}
+		if p.ApacheServerRoot != "" || p.ApacheConf != "" {
+			return errors.New(`manifest: apache_server_root and apache_conf must be omitted when target is "jdk"`)
+		}
 	case spec.TargetNginx:
 		if p.CatalinaBase != "" {
 			return errors.New(`manifest: catalina_base must be omitted when target is "nginx"`)
 		}
+		if p.ApacheServerRoot != "" || p.ApacheConf != "" {
+			return errors.New(`manifest: apache_server_root and apache_conf must be omitted when target is "nginx"`)
+		}
 		if err := validateNginxFields(p, allowRoots); err != nil {
+			return err
+		}
+	case spec.TargetApache:
+		if p.CatalinaBase != "" {
+			return errors.New(`manifest: catalina_base must be omitted when target is "apache"`)
+		}
+		if p.NginxPrefix != "" || p.NginxConf != "" {
+			return errors.New(`manifest: nginx_prefix and nginx_conf must be omitted when target is "apache"`)
+		}
+		if err := validateApacheFields(p, allowRoots); err != nil {
 			return err
 		}
 	}
@@ -328,7 +352,7 @@ func validatePayload(p *spec.ManifestPayload, o Options) error {
 	}
 
 	switch p.Target {
-	case spec.TargetNginx:
+	case spec.TargetNginx, spec.TargetApache:
 		switch p.RunnerMode {
 		case spec.RunnerModeSystemd, spec.RunnerModeDirect:
 		default:
@@ -383,6 +407,44 @@ func validateNginxFields(p *spec.ManifestPayload, allowRoots []string) error {
 		return fmt.Errorf("manifest: %w", err)
 	}
 	if _, err := checkAllowlistedPath(p.NginxConf, "nginx_conf", allowRoots); err != nil {
+		return err
+	}
+
+	switch p.RunnerMode {
+	case spec.RunnerModeDirect:
+		if p.SystemdUnit != "" {
+			return errors.New(`manifest: systemd_unit must be omitted when runner_mode is "direct"`)
+		}
+	case spec.RunnerModeSystemd:
+		if err := adapter.ValidateSystemdUnit(p.SystemdUnit); err != nil {
+			return fmt.Errorf("manifest: %w", err)
+		}
+	}
+	return nil
+}
+
+// validateApacheFields validates apache_server_root/apache_conf/
+// systemd_unit, required for target == "apache" (apache_server_root/
+// apache_conf back the fixed `httpd -d <server_root> -f <conf>` argv used
+// for preflight/stop/start in both runner modes; systemd_unit is required
+// only for runner_mode == "systemd").
+func validateApacheFields(p *spec.ManifestPayload, allowRoots []string) error {
+	if p.ApacheServerRoot == "" {
+		return errors.New(`manifest: apache_server_root is required when target is "apache"`)
+	}
+	if err := adapter.ValidateApacheServerRoot(p.ApacheServerRoot); err != nil {
+		return fmt.Errorf("manifest: %w", err)
+	}
+	if _, err := checkAllowlistedPath(p.ApacheServerRoot, "apache_server_root", allowRoots); err != nil {
+		return err
+	}
+	if p.ApacheConf == "" {
+		return errors.New(`manifest: apache_conf is required when target is "apache"`)
+	}
+	if err := adapter.ValidateApacheConf(p.ApacheConf); err != nil {
+		return fmt.Errorf("manifest: %w", err)
+	}
+	if _, err := checkAllowlistedPath(p.ApacheConf, "apache_conf", allowRoots); err != nil {
 		return err
 	}
 

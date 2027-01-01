@@ -325,3 +325,114 @@ func TestNginxPreflightRespectsTighterParentDeadline(t *testing.T) {
 		t.Fatalf("nginxPreflight took %s, want bounded by the parent's 100ms deadline, not the 15s cap", elapsed)
 	}
 }
+
+// fakeApacheScript builds a synthetic (non-production) fake httpd binary at
+// dir/bin/httpd for tests, mirroring fakeNginxScript: when exitCode is 0 it
+// succeeds silently; when non-zero, it writes stderrText to stderr
+// (simulating `httpd -t`'s validation failure output, including
+// credential-shaped lines that must come back masked) before exiting
+// exitCode.
+func fakeApacheScript(t *testing.T, dir string, exitCode int, stderrText string) {
+	t.Helper()
+	bin := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\n"
+	if stderrText != "" {
+		script += "cat <<'EOF' >&2\n" + stderrText + "\nEOF\n"
+	}
+	script += "exit " + string(rune('0'+exitCode)) + "\n"
+	if err := os.WriteFile(filepath.Join(bin, "httpd"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// applyRequestFromApacheFields builds the minimal swapper.ApplyRequest
+// fields apachePreflight reads: Target (to gate the no-op case),
+// NewVersionDir (where the staged httpd binary is found, at
+// <dir>/bin/httpd), and ApacheServerRoot/ApacheConf (the fixed `-d`/`-f`
+// argv values).
+func applyRequestFromApacheFields(target spec.TargetKind, newVersionDir, serverRoot, conf string) swapper.ApplyRequest {
+	return swapper.ApplyRequest{
+		Target:           target,
+		NewVersionDir:    newVersionDir,
+		ApacheServerRoot: serverRoot,
+		ApacheConf:       conf,
+	}
+}
+
+func TestApachePreflightNoOpForNonApacheTarget(t *testing.T) {
+	if err := apachePreflight(context.Background(), applyRequestFromApacheFields(spec.TargetTomcat, "", "", "")); err != nil {
+		t.Fatalf("apachePreflight on a non-apache target must be a no-op: %v", err)
+	}
+}
+
+func TestApachePreflightSuccess(t *testing.T) {
+	dir := t.TempDir()
+	fakeApacheScript(t, dir, 0, "")
+	req := applyRequestFromApacheFields(spec.TargetApache, dir, filepath.Join(dir, "etc"), filepath.Join(dir, "etc", "httpd.conf"))
+	if err := apachePreflight(context.Background(), req); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestApachePreflightFailureMasksMultilineStderr(t *testing.T) {
+	dir := t.TempDir()
+	stderrText := "AH00526: Syntax error\nRequestHeader set Authorization \"Bearer sekrit-token-value\""
+	fakeApacheScript(t, dir, 1, stderrText)
+	req := applyRequestFromApacheFields(spec.TargetApache, dir, filepath.Join(dir, "etc"), filepath.Join(dir, "etc", "httpd.conf"))
+
+	err := apachePreflight(context.Background(), req)
+	if err == nil {
+		t.Fatal("expected error for failing httpd -t, got nil")
+	}
+	if strings.Contains(err.Error(), "sekrit-token-value") {
+		t.Fatalf("preflight error leaked an unmasked secret: %v", err)
+	}
+	if !strings.Contains(err.Error(), "[REDACTED]") {
+		t.Fatalf("expected masked stderr in error, got: %v", err)
+	}
+}
+
+func TestApachePreflightRespectsTighterParentDeadline(t *testing.T) {
+	dir := t.TempDir()
+	// A fake httpd that sleeps longer than the parent's deadline, so a
+	// tighter parent deadline (not the 15s cap) must be what aborts it.
+	bin := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\nsleep 5\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(bin, "httpd"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	req := applyRequestFromApacheFields(spec.TargetApache, dir, filepath.Join(dir, "etc"), filepath.Join(dir, "etc", "httpd.conf"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	err := apachePreflight(ctx, req)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected error from the tighter parent deadline, got nil")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("apachePreflight took %s, want bounded by the parent's 100ms deadline, not the 15s cap", elapsed)
+	}
+}
+
+func TestApacheNoApachectlUsed(t *testing.T) {
+	// apachectl is a shell wrapper on many distros; apachePreflight must
+	// call the real httpd binary directly, never apachectl.
+	dir := t.TempDir()
+	fakeApacheScript(t, dir, 0, "")
+	req := applyRequestFromApacheFields(spec.TargetApache, dir, filepath.Join(dir, "etc"), filepath.Join(dir, "etc", "httpd.conf"))
+	if err := apachePreflight(context.Background(), req); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "bin", "apachectl")); err == nil {
+		t.Fatal("apachectl must never be staged/invoked by apachePreflight")
+	}
+}

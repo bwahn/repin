@@ -17,6 +17,9 @@ const TargetTomcat Target = "tomcat"
 // TargetNginx identifies the nginx adapter.
 const TargetNginx Target = "nginx"
 
+// TargetApache identifies the Apache HTTP Server (httpd) adapter.
+const TargetApache Target = "apache"
+
 // Adapter exposes target-specific behavior that would otherwise be
 // duplicated or hardcoded across internal/* packages.
 type Adapter interface {
@@ -30,6 +33,7 @@ type Adapter interface {
 var registry = map[Target]Adapter{
 	TargetTomcat: tomcatAdapter{},
 	TargetNginx:  nginxAdapter{},
+	TargetApache: apacheAdapter{},
 }
 
 // For returns the Adapter registered for t, or an error if t is unknown or

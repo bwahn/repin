@@ -423,6 +423,38 @@ func TestNginxAutoRollbackStopsBeforeSwapBack(t *testing.T) {
 	}
 }
 
+// TestApacheAutoRollbackStopsBeforeSwapBack mirrors
+// TestNginxAutoRollbackStopsBeforeSwapBack: a new httpd master may still be
+// alive and bound to the listening socket even though its HTTP healthcheck
+// failed, so runRollback must stop it before swapping the symlink back.
+func TestApacheAutoRollbackStopsBeforeSwapBack(t *testing.T) {
+	env := newTestEnv(t)
+	runner := &fakeRunner{}
+	hc := &fakeHealth{results: []health.Result{{Status: health.StatusTimeout}, {Status: health.StatusHealthy}}}
+	deps := env.deps(runner, hc)
+
+	req := env.applyRequest()
+	req.Target = spec.TargetApache
+	req.CatalinaBase = ""
+	req.ApacheServerRoot = env.appRoot
+	req.ApacheConf = filepath.Join(env.appRoot, "httpd.conf")
+
+	res := Apply(context.Background(), req, deps)
+	if res.ExitCode != spec.ExitRolledBack {
+		t.Fatalf("exit code = %d, want %d: %+v", res.ExitCode, spec.ExitRolledBack, res)
+	}
+	if len(runner.stopCalls) != 2 {
+		t.Fatalf("stop calls = %d, want 2 (pre-swap + pre-rollback-swap-back): %+v", len(runner.stopCalls), runner.stopCalls)
+	}
+	if len(runner.startCalls) != 2 {
+		t.Fatalf("start calls = %d, want 2 (post-swap + post-rollback-swap-back): %+v", len(runner.startCalls), runner.startCalls)
+	}
+	target, err := os.Readlink(env.symlinkPath)
+	if err != nil || target != env.v1 {
+		t.Fatalf("symlink target = %q, err=%v, want rolled back to %q", target, err, env.v1)
+	}
+}
+
 func TestApplyRollbackHealthFailure(t *testing.T) {
 	env := newTestEnv(t)
 	runner := &fakeRunner{}
@@ -620,6 +652,66 @@ func TestBuildArgvNginxSystemd(t *testing.T) {
 	}
 }
 
+func TestBuildArgvApacheDirect(t *testing.T) {
+	env := RunnerEnv{Mode: spec.RunnerModeDirect, Target: spec.TargetApache, ServiceName: "apache", ApacheHome: "/opt/apache/current", ApacheServerRoot: "/opt/apache/etc", ApacheConf: "/opt/apache/etc/httpd.conf"}
+
+	bin, argv, _, err := BuildArgv(env, "stop")
+	if err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	if bin != filepath.Join(env.ApacheHome, "bin", "httpd") {
+		t.Fatalf("bin = %q", bin)
+	}
+	wantStop := []string{"-d", env.ApacheServerRoot, "-f", env.ApacheConf, "-k", "stop"}
+	if !equalArgv(argv, wantStop) {
+		t.Fatalf("stop argv = %v, want %v", argv, wantStop)
+	}
+
+	bin, argv, _, err = BuildArgv(env, "start")
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if bin != filepath.Join(env.ApacheHome, "bin", "httpd") {
+		t.Fatalf("bin = %q", bin)
+	}
+	wantStart := []string{"-d", env.ApacheServerRoot, "-f", env.ApacheConf, "-k", "start"}
+	if !equalArgv(argv, wantStart) {
+		t.Fatalf("start argv = %v, want %v", argv, wantStart)
+	}
+
+	// direct mode is nginx/apache-only.
+	tomcatEnv := RunnerEnv{Mode: spec.RunnerModeDirect, Target: spec.TargetTomcat, ServiceName: "tomcat"}
+	if _, _, _, err := BuildArgv(tomcatEnv, "start"); err == nil {
+		t.Fatal("expected error: direct mode on a non-nginx/apache target")
+	}
+}
+
+func TestBuildArgvApacheSystemd(t *testing.T) {
+	env := RunnerEnv{Mode: spec.RunnerModeSystemd, Target: spec.TargetApache, ServiceName: "apache", SystemdUnit: "repin-demo-apache.service"}
+
+	bin, argv, _, err := BuildArgv(env, "stop")
+	if err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	if bin != "systemctl" || !equalArgv(argv, []string{"stop", env.SystemdUnit}) {
+		t.Fatalf("stop: bin=%q argv=%v", bin, argv)
+	}
+
+	bin, argv, _, err = BuildArgv(env, "start")
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if bin != "systemctl" || !equalArgv(argv, []string{"start", env.SystemdUnit}) {
+		t.Fatalf("start: bin=%q argv=%v, want no \"restart\" (binary swap happens between stop and start)", bin, argv)
+	}
+
+	for _, bad := range []string{"-rf", "httpd", ""} {
+		if _, _, _, err := BuildArgv(RunnerEnv{Mode: spec.RunnerModeSystemd, Target: spec.TargetApache, ServiceName: "apache", SystemdUnit: bad}, "start"); err == nil {
+			t.Fatalf("systemd_unit %q should be rejected", bad)
+		}
+	}
+}
+
 func equalArgv(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
@@ -710,6 +802,104 @@ func TestDirectNginxStopWaitsForPIDExit(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed < 500*time.Millisecond {
 		t.Fatalf("directNginxStop returned before the recorded pid exited (after %s); it must poll, not just trust the `-s stop` exit code", elapsed)
+	}
+}
+
+func TestDirectApacheStopWaitsForPIDExit(t *testing.T) {
+	dir := t.TempDir()
+	home := filepath.Join(dir, "home")
+	serverRoot := filepath.Join(dir, "etc")
+	logsDir := filepath.Join(serverRoot, "logs")
+	bin := filepath.Join(home, "bin")
+	for _, d := range []string{bin, logsDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Fake httpd binary: a synthetic test fixture (not a production
+	// shell-out) that simulates `httpd -k stop` returning 0 immediately
+	// while the real master process lingers briefly, exercising exactly
+	// the race waitForApachePIDExit guards against.
+	script := "#!/bin/sh\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(bin, "httpd"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	proc := exec.Command("sleep", "1")
+	if err := proc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// Reap promptly on exit in a goroutine (rather than via a deferred
+	// Wait at the end of the test) so the process table entry actually
+	// disappears when it exits, the same way a real (non-child) httpd
+	// master's PID would stop responding to kill(pid, 0) on exit instead
+	// of lingering as a zombie until some later Wait call.
+	go proc.Wait()
+	pid := proc.Process.Pid
+	if err := os.WriteFile(filepath.Join(logsDir, "httpd.pid"), []byte(strconv.Itoa(pid)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	env := RunnerEnv{
+		Mode:             spec.RunnerModeDirect,
+		Target:           spec.TargetApache,
+		ServiceName:      "apache",
+		ApacheHome:       home,
+		ApacheServerRoot: serverRoot,
+		ApacheConf:       filepath.Join(serverRoot, "httpd.conf"),
+	}
+
+	start := time.Now()
+	if err := directApacheStop(context.Background(), env); err != nil {
+		t.Fatalf("directApacheStop: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 500*time.Millisecond {
+		t.Fatalf("directApacheStop returned before the recorded pid exited (after %s); it must poll, not just trust the `-k stop` exit code", elapsed)
+	}
+}
+
+// TestDirectApacheStopToleratesMissingPidfile guards the PR 3 lesson this
+// adapter is required to apply: during a rollback's pre-rollback stop, an
+// already-crashed httpd (or one that never started, leaving no pidfile)
+// must be treated as already stopped, not as a stop failure — otherwise
+// auto-rollback would wrongly escalate from exit 2 to exit 3.
+func TestDirectApacheStopToleratesMissingPidfile(t *testing.T) {
+	dir := t.TempDir()
+	home := filepath.Join(dir, "home")
+	serverRoot := filepath.Join(dir, "etc")
+	bin := filepath.Join(home, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A httpd binary that would fail if actually invoked (simulating
+	// "httpd: no pid file exists!"), to prove directApacheStop never runs
+	// it when there is no live pid to stop.
+	script := "#!/bin/sh\necho 'httpd: no pid file exists!' >&2\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(bin, "httpd"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	env := RunnerEnv{
+		Mode:             spec.RunnerModeDirect,
+		Target:           spec.TargetApache,
+		ServiceName:      "apache",
+		ApacheHome:       home,
+		ApacheServerRoot: serverRoot,
+		ApacheConf:       filepath.Join(serverRoot, "httpd.conf"),
+	}
+
+	if err := directApacheStop(context.Background(), env); err != nil {
+		t.Fatalf("directApacheStop with no pidfile must tolerate already-stopped, got: %v", err)
+	}
+}
+
+func TestApachePIDAliveTreatsEPERMAsAlive(t *testing.T) {
+	// PID 1 (init/launchd) exists but this test process cannot signal it:
+	// kill(1, 0) returns EPERM, which apachePIDAlive must treat as alive,
+	// never as exited.
+	if !apachePIDAlive(1) {
+		t.Fatal("apachePIDAlive(1): want true (EPERM must be treated as still alive), got false")
 	}
 }
 

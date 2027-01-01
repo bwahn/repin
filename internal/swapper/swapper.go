@@ -57,6 +57,17 @@ type RunnerEnv struct {
 	NginxHome   string
 	NginxPrefix string
 	NginxConf   string
+
+	// ApacheHome, ApacheServerRoot, and ApacheConf are apache-only (Target
+	// == spec.TargetApache); zero-valued otherwise. ApacheHome is the
+	// stable repin-owned symlink (the same path before and after swap,
+	// analogous to CatalinaHome/NginxHome), used to locate the httpd
+	// binary at <ApacheHome>/bin/httpd. SystemdUnit (below) is reused for
+	// apache's "systemd" runner_mode the same way it is for nginx.
+	ApacheHome       string
+	ApacheServerRoot string
+	ApacheConf       string
+
 	SystemdUnit string
 }
 
@@ -114,15 +125,17 @@ func (defaultHealthChecker) Check(ctx context.Context, hc spec.HealthcheckSpec, 
 // targetParams is the subset of ApplyRequest/RollbackRequest needed to build
 // a RunnerEnv.
 type targetParams struct {
-	Target       spec.TargetKind
-	SymlinkPath  string
-	CatalinaBase string
-	JavaHome     string
-	ServiceName  string
-	RunnerMode   spec.RunnerMode
-	NginxPrefix  string
-	NginxConf    string
-	SystemdUnit  string
+	Target           spec.TargetKind
+	SymlinkPath      string
+	CatalinaBase     string
+	JavaHome         string
+	ServiceName      string
+	RunnerMode       spec.RunnerMode
+	NginxPrefix      string
+	NginxConf        string
+	ApacheServerRoot string
+	ApacheConf       string
+	SystemdUnit      string
 }
 
 func runnerEnvFor(p targetParams) RunnerEnv {
@@ -134,6 +147,11 @@ func runnerEnvFor(p targetParams) RunnerEnv {
 		env.NginxHome = p.SymlinkPath
 		env.NginxPrefix = p.NginxPrefix
 		env.NginxConf = p.NginxConf
+		env.SystemdUnit = p.SystemdUnit
+	case spec.TargetApache:
+		env.ApacheHome = p.SymlinkPath
+		env.ApacheServerRoot = p.ApacheServerRoot
+		env.ApacheConf = p.ApacheConf
 		env.SystemdUnit = p.SystemdUnit
 	default:
 		env.CatalinaHome = p.SymlinkPath
@@ -155,6 +173,8 @@ type ApplyRequest struct {
 	RunnerMode       spec.RunnerMode
 	NginxPrefix      string
 	NginxConf        string
+	ApacheServerRoot string
+	ApacheConf       string
 	SystemdUnit      string
 	NewVersionDir    string
 	ManifestRaw      []byte
@@ -165,7 +185,7 @@ type ApplyRequest struct {
 }
 
 func (r ApplyRequest) targetParams() targetParams {
-	return targetParams{r.Target, r.SymlinkPath, r.CatalinaBase, r.JavaHome, r.ServiceName, r.RunnerMode, r.NginxPrefix, r.NginxConf, r.SystemdUnit}
+	return targetParams{r.Target, r.SymlinkPath, r.CatalinaBase, r.JavaHome, r.ServiceName, r.RunnerMode, r.NginxPrefix, r.NginxConf, r.ApacheServerRoot, r.ApacheConf, r.SystemdUnit}
 }
 
 // RollbackRequest describes the target identity and healthcheck for a
@@ -180,6 +200,8 @@ type RollbackRequest struct {
 	RunnerMode       spec.RunnerMode
 	NginxPrefix      string
 	NginxConf        string
+	ApacheServerRoot string
+	ApacheConf       string
 	SystemdUnit      string
 	Healthcheck      spec.HealthcheckSpec
 	FatalLogPatterns []string
@@ -188,7 +210,7 @@ type RollbackRequest struct {
 }
 
 func (r RollbackRequest) targetParams() targetParams {
-	return targetParams{r.Target, r.SymlinkPath, r.CatalinaBase, r.JavaHome, r.ServiceName, r.RunnerMode, r.NginxPrefix, r.NginxConf, r.SystemdUnit}
+	return targetParams{r.Target, r.SymlinkPath, r.CatalinaBase, r.JavaHome, r.ServiceName, r.RunnerMode, r.NginxPrefix, r.NginxConf, r.ApacheServerRoot, r.ApacheConf, r.SystemdUnit}
 }
 
 // Apply runs stage(already done by caller)->snapshot->swap->healthcheck,
@@ -341,12 +363,16 @@ func runRollback(ctx context.Context, deps Dependencies, params targetParams, me
 	currentClean := strings.TrimRight(current, string(filepath.Separator))
 	prevClean := strings.TrimRight(meta.PreviousTargetPath, string(filepath.Separator))
 	if currentClean != prevClean {
-		if params.Target == spec.TargetNginx {
-			// Unlike a crashed JVM (tomcat/jdk), the new nginx master may
-			// still be alive and bound to the listening socket even
-			// though the HTTP healthcheck failed (e.g. a 404 on
-			// /health): stop it before swapping back, or the old
-			// binary's subsequent start races it for the same port.
+		if params.Target == spec.TargetNginx || params.Target == spec.TargetApache {
+			// Unlike a crashed JVM (tomcat/jdk), the new nginx/httpd
+			// master may still be alive and bound to the listening
+			// socket even though the HTTP healthcheck failed (e.g. a 404
+			// on /health): stop it before swapping back, or the old
+			// binary's subsequent start races it for the same port. For
+			// apache, directApacheStop already tolerates an already-
+			// exited process or a missing pidfile (returning nil), so
+			// this only actually fails (escalating to rollback_failed,
+			// exit 3) when a live httpd master refuses to stop.
 			if err := deps.Runner.Stop(ctx, runnerEnvFor(params)); err != nil {
 				return fail(fmt.Sprintf("pre-rollback stop failed: %v", err))
 			}
@@ -613,9 +639,9 @@ func BuildArgv(env RunnerEnv, action string) (bin string, argv []string, environ
 	}
 	switch env.Mode {
 	case spec.RunnerModeSystemd:
-		if env.Target == spec.TargetNginx {
-			// nginx systemd mode runs two separate steps (stop, then
-			// start after the binary swap) rather than tomcat/jdk's
+		if env.Target == spec.TargetNginx || env.Target == spec.TargetApache {
+			// nginx/apache systemd mode runs two separate steps (stop,
+			// then start after the binary swap) rather than tomcat/jdk's
 			// single restart, because the binary under the unit must
 			// change between the two, per the "direct" mode rationale.
 			switch action {
@@ -637,28 +663,50 @@ func BuildArgv(env RunnerEnv, action string) (bin string, argv []string, environ
 		}
 		return "systemctl", []string{"restart", env.ServiceName}, os.Environ(), nil
 	case spec.RunnerModeDirect:
-		if env.Target != spec.TargetNginx {
-			return "", nil, nil, fmt.Errorf("swapper: runner_mode %q is nginx-only", spec.RunnerModeDirect)
-		}
-		if env.NginxHome == "" {
-			return "", nil, nil, errors.New("swapper: direct mode requires NginxHome")
-		}
-		bin = filepath.Join(env.NginxHome, "sbin", "nginx")
-		switch action {
-		case "stop":
-			argv, err = adapter.NginxStopArgs(env.NginxPrefix, env.NginxConf)
-		case "start":
-			argv, err = adapter.NginxStartArgs(env.NginxPrefix, env.NginxConf)
+		switch env.Target {
+		case spec.TargetNginx:
+			if env.NginxHome == "" {
+				return "", nil, nil, errors.New("swapper: direct mode requires NginxHome")
+			}
+			bin = filepath.Join(env.NginxHome, "sbin", "nginx")
+			switch action {
+			case "stop":
+				argv, err = adapter.NginxStopArgs(env.NginxPrefix, env.NginxConf)
+			case "start":
+				argv, err = adapter.NginxStartArgs(env.NginxPrefix, env.NginxConf)
+			default:
+				return "", nil, nil, fmt.Errorf("swapper: unknown action %q", action)
+			}
+			if err != nil {
+				return "", nil, nil, err
+			}
+			if err := adapter.ValidateNginxBinary(bin); err != nil {
+				return "", nil, nil, err
+			}
+			return bin, argv, os.Environ(), nil
+		case spec.TargetApache:
+			if env.ApacheHome == "" {
+				return "", nil, nil, errors.New("swapper: direct mode requires ApacheHome")
+			}
+			bin = filepath.Join(env.ApacheHome, "bin", "httpd")
+			switch action {
+			case "stop":
+				argv, err = adapter.ApacheStopArgs(env.ApacheServerRoot, env.ApacheConf)
+			case "start":
+				argv, err = adapter.ApacheStartArgs(env.ApacheServerRoot, env.ApacheConf)
+			default:
+				return "", nil, nil, fmt.Errorf("swapper: unknown action %q", action)
+			}
+			if err != nil {
+				return "", nil, nil, err
+			}
+			if err := adapter.ValidateApacheBinary(bin); err != nil {
+				return "", nil, nil, err
+			}
+			return bin, argv, os.Environ(), nil
 		default:
-			return "", nil, nil, fmt.Errorf("swapper: unknown action %q", action)
+			return "", nil, nil, fmt.Errorf("swapper: runner_mode %q is nginx/apache-only", spec.RunnerModeDirect)
 		}
-		if err != nil {
-			return "", nil, nil, err
-		}
-		if err := adapter.ValidateNginxBinary(bin); err != nil {
-			return "", nil, nil, err
-		}
-		return bin, argv, os.Environ(), nil
 	case spec.RunnerModeCatalina:
 		if env.CatalinaHome == "" {
 			return "", nil, nil, errors.New("swapper: catalina mode requires CatalinaHome")
@@ -688,8 +736,13 @@ func BuildArgv(env RunnerEnv, action string) (bin string, argv []string, environ
 type execRunner struct{}
 
 func (execRunner) Stop(ctx context.Context, env RunnerEnv) error {
-	if env.Target == spec.TargetNginx && env.Mode == spec.RunnerModeDirect {
-		return directNginxStop(ctx, env)
+	if env.Mode == spec.RunnerModeDirect {
+		switch env.Target {
+		case spec.TargetNginx:
+			return directNginxStop(ctx, env)
+		case spec.TargetApache:
+			return directApacheStop(ctx, env)
+		}
 	}
 	return runFixed(ctx, env, "stop")
 }
@@ -771,6 +824,87 @@ func waitForPIDExit(ctx context.Context, pid int, timeout, pollInterval time.Dur
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("swapper: nginx master pid %d still running after %s", pid, timeout)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pollInterval):
+		}
+	}
+}
+
+// apacheStopPIDWaitTimeout and apacheStopPIDPollInterval mirror the nginx
+// direct-stop poll bounds exactly, per docs/architecture.md (swap ordering):
+// stop -> swap -> start, never "graceful"/"restart".
+const (
+	apacheStopPIDWaitTimeout  = 10 * time.Second
+	apacheStopPIDPollInterval = 100 * time.Millisecond
+)
+
+// apachePIDAlive reports whether pid is still alive via a zero-signal
+// kill(2). Unlike waitForPIDExit's nginx-era treatment of every error as
+// "exited", EPERM here is explicitly treated as still alive: EPERM means
+// the process exists but this process lacks permission to signal it, never
+// that it has exited (only ESRCH, or any other lookup failure, means that).
+func apachePIDAlive(pid int) bool {
+	err := syscall.Kill(pid, 0)
+	return err == nil || err == syscall.EPERM
+}
+
+// readApachePID reads and parses an apache-style PID file (a single
+// integer, optionally followed by whitespace/newline).
+func readApachePID(path string) (int, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || pid <= 0 {
+		return 0, fmt.Errorf("swapper: invalid apache pid file %q", path)
+	}
+	return pid, nil
+}
+
+// directApacheStop runs the fixed `httpd -k stop` argv, then — best effort
+// — polls for the previously-recorded master PID to exit before returning,
+// so the caller's subsequent symlink swap + start do not race the still-
+// shutting-down old master for the listening socket. Per docs/architecture
+// (swap ordering), stop -> swap -> start is used instead of "graceful"
+// (which would keep the old master binary running) or "restart" (which
+// complicates rollback).
+//
+// If no pidfile exists, or the pid it names is no longer alive, the
+// instance is treated as already stopped and `httpd -k stop` is never
+// run: calling stop against an already-stopped httpd instance fails
+// (httpd: no pid file exists), which would otherwise escalate a rollback's
+// pre-rollback stop from a tolerated already-stopped state into a
+// rollback_failed (exit 3) — this tolerance is what keeps that case at the
+// normal auto-rollback exit code (2).
+func directApacheStop(ctx context.Context, env RunnerEnv) error {
+	pidPath := filepath.Join(env.ApacheServerRoot, "logs", "httpd.pid")
+	pid, pidErr := readApachePID(pidPath)
+	if pidErr != nil || !apachePIDAlive(pid) {
+		return nil
+	}
+
+	if err := runFixed(ctx, env, "stop"); err != nil {
+		return err
+	}
+	return waitForApachePIDExit(ctx, pid, apacheStopPIDWaitTimeout, apacheStopPIDPollInterval)
+}
+
+// waitForApachePIDExit polls, at pollInterval, for pid to stop existing, for
+// up to timeout, bounded by ctx. EPERM is treated as still alive (never as
+// exited); only ESRCH (or any other kill(2) failure) means the process is
+// gone.
+func waitForApachePIDExit(ctx context.Context, pid int, timeout, pollInterval time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		if !apachePIDAlive(pid) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("swapper: apache httpd pid %d still running after %s", pid, timeout)
 		}
 		select {
 		case <-ctx.Done():

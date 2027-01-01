@@ -1,9 +1,9 @@
 # repin
 
-A zero-SSH, pull-based runtime upgrader for Apache Tomcat, the JDK, and
-nginx: a single static Go binary (`CGO_ENABLED=0`, stdlib-only) that
-performs atomic symlink upgrades and automatic rollback of Tomcat/JDK/nginx
-layouts.
+A zero-SSH, pull-based runtime upgrader for Apache Tomcat, the JDK, nginx,
+and the Apache HTTP Server (httpd): a single static Go binary
+(`CGO_ENABLED=0`, stdlib-only) that performs atomic symlink upgrades and
+automatic rollback of Tomcat/JDK/nginx/apache layouts.
 
 ## Status & Known v0.1 Limitations
 
@@ -28,8 +28,9 @@ production hosts.
   case. An explicit `rollback` is required.
 - `scan` and `verify` fall back to a per-target prod default allowlist when
   `--allow-path` is omitted — `/opt/tomcat`, `/opt/java`, `/var/lib/tomcat`
-  for `target: "tomcat"`/`"jdk"`, or `/opt/nginx`, `/var/lib/nginx`,
-  `/var/log/nginx` for `target: "nginx"` (see
+  for `target: "tomcat"`/`"jdk"`, `/opt/nginx`, `/var/lib/nginx`,
+  `/var/log/nginx` for `target: "nginx"`, or `/opt/apache`,
+  `/var/lib/apache`, `/var/log/apache` for `target: "apache"` (see
   [`internal/adapter`](internal/adapter) and
   [`internal/manifest`](internal/manifest)). **`-allow-path` is required on
   every `apply` and `rollback` invocation** (repeated, once per allowed
@@ -51,6 +52,14 @@ production hosts.
   (`apt`/`dnf`) upgrade path, and no `nginx -s reload`-based binary
   upgrade — `reload` keeps the old master binary running, so repin always
   does `stop` -> swap -> `start`.
+- apache's adapter mirrors nginx's exactly: the immutable `symlink_path`
+  under `/opt/apache/versions/<version>/` (holding `bin/httpd` and a
+  version-scoped webroot) stays separate from the external, unversioned
+  `apache_server_root`/`apache_conf` (e.g. under `/var/lib/apache/`), and
+  `apply` never calls `apachectl` (a shell wrapper on many distros) — only
+  the real `httpd` binary directly, via `-t`/`-k stop`/`-k start`, never
+  `-S`/`-D DUMP_*` or `-k graceful`/`-k restart`. Same non-goals: no OS
+  package upgrade path, no graceful/restart-based binary upgrade.
 
 ## Safety Model
 

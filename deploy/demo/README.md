@@ -137,6 +137,35 @@ explicit rollback exit 0) in one go:
 ./deploy/demo/nginx-walkthrough.sh
 ```
 
+## apache lab
+
+Two more containers exercise the apache adapter (`runner_mode: "direct"`),
+mirroring the nginx managed/unmanaged pair:
+
+| Container | Host port | `/opt/apache/current` | Classification |
+|---|---|---|---|
+| `apache-managed` | `127.0.0.1:8085` | symlink | MANAGED |
+| `apache-unmanaged` | `127.0.0.1:8086` | plain directory | UNMANAGED |
+
+Both ship three `/opt/apache/versions/<version>/` directories built from this
+same image's own `/usr/local/apache2/bin/httpd` (so shared libs always
+match): `2.4.58` and `2.4.59` are healthy (each has a `htdocs/health.html`);
+`2.4.60-fail` deliberately omits it, so swapping onto it makes the post-swap
+`/health` healthcheck fail without needing a different httpd build. The
+external, version-independent server-root/conf live under
+`/var/lib/apache/instance/` (`httpd.conf`, plus a deliberately-broken
+`broken.conf` for the preflight scenario) — never inside a version
+directory. `apply`/`rollback` call the real `httpd` binary directly
+(`-t`/`-k stop`/`-k start`); `apachectl` is never invoked.
+
+Run all six scenarios (scan; unmanaged refusal exit 1; preflight invalid-conf
+failure exit 1; healthy apply exit 0; failing-health auto-rollback exit 2;
+explicit rollback exit 0) in one go:
+
+```sh
+./deploy/demo/apache-walkthrough.sh
+```
+
 ## Tear down cleanly
 
 ```sh

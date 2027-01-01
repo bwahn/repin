@@ -91,8 +91,56 @@ services:
       retries: 10
       start_period: 10s
 
+  apache-managed:
+    build:
+      context: ./image/apache
+      dockerfile: Dockerfile
+      args:
+        LAYOUT: managed
+    image: repin-demo/apache-managed
+    container_name: repin-demo-apache-managed
+    environment:
+      APACHE_HOME: /opt/apache/current
+      APACHE_SERVER_ROOT: /var/lib/apache/instance
+      APACHE_CONF: /var/lib/apache/instance/httpd.conf
+    ports:
+      - "127.0.0.1:8085:8080"
+    volumes:
+      - repin-state-apache-managed:/var/lib/repin
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  apache-unmanaged:
+    build:
+      context: ./image/apache
+      dockerfile: Dockerfile
+      args:
+        LAYOUT: unmanaged
+    image: repin-demo/apache-unmanaged
+    container_name: repin-demo-apache-unmanaged
+    environment:
+      APACHE_HOME: /opt/apache/current
+      APACHE_SERVER_ROOT: /var/lib/apache/instance
+      APACHE_CONF: /var/lib/apache/instance/httpd.conf
+    ports:
+      - "127.0.0.1:8086:8080"
+    volumes:
+      - repin-state-apache-unmanaged:/var/lib/repin
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
 volumes:
   repin-state-managed:
   repin-state-unmanaged:
   repin-state-nginx-managed:
   repin-state-nginx-unmanaged:
+  repin-state-apache-managed:
+  repin-state-apache-unmanaged:

@@ -872,3 +872,229 @@ func TestVerify_NginxFieldValidation(t *testing.T) {
 		}
 	})
 }
+
+// apacheRoot resolves an AllowPaths-ready apache root under a fresh
+// t.TempDir(), mirroring nginxRoot.
+func apacheRoot(t *testing.T) string {
+	t.Helper()
+	tmp := t.TempDir()
+	root := filepath.Join(tmp, "opt", "apache")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+func validApachePayload(t *testing.T, root string, mode spec.RunnerMode) spec.ManifestPayload {
+	t.Helper()
+	symlinkPath := filepath.Join(root, "current")
+	serverRoot := filepath.Join(root, "etc")
+	if err := os.MkdirAll(symlinkPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(serverRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := spec.ManifestPayload{
+		TaskID:           "task-apache-001",
+		Target:           spec.TargetApache,
+		SymlinkPath:      symlinkPath,
+		ServiceName:      "apache",
+		RunnerMode:       mode,
+		ApacheServerRoot: serverRoot,
+		ApacheConf:       filepath.Join(serverRoot, "httpd.conf"),
+		Artifact: spec.ArtifactSpec{
+			Version: "2.4.58",
+			URL:     "https://example.test/artifacts/httpd-2.4.58.tar.gz",
+			SHA256:  strings.Repeat("d", 64),
+		},
+		Healthcheck: spec.HealthcheckSpec{
+			HTTP: &spec.HTTPHealthcheck{
+				URL:            "http://127.0.0.1:8085/health",
+				ExpectedStatus: 200,
+				TimeoutSeconds: 30,
+			},
+		},
+		FatalLogPatterns: []string{"emerg"},
+		ExpiresAt:        validExpiry(),
+	}
+	if mode == spec.RunnerModeSystemd {
+		p.SystemdUnit = "repin-demo-apache.service"
+	}
+	return p
+}
+
+func TestVerify_ValidApacheDirect(t *testing.T) {
+	root := apacheRoot(t)
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	p := validApachePayload(t, root, spec.RunnerModeDirect)
+	raw := signManifest(t, priv, p)
+
+	m, err := Verify(raw, pub, baseOptions([]string{root}))
+	if err != nil {
+		t.Fatalf("Verify: unexpected error: %v", err)
+	}
+	if m.Target != spec.TargetApache || m.RunnerMode != spec.RunnerModeDirect {
+		t.Fatalf("unexpected manifest: %+v", m)
+	}
+}
+
+func TestVerify_ValidApacheSystemd(t *testing.T) {
+	root := apacheRoot(t)
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	p := validApachePayload(t, root, spec.RunnerModeSystemd)
+	raw := signManifest(t, priv, p)
+
+	m, err := Verify(raw, pub, baseOptions([]string{root}))
+	if err != nil {
+		t.Fatalf("Verify: unexpected error: %v", err)
+	}
+	if m.SystemdUnit != "repin-demo-apache.service" {
+		t.Fatalf("SystemdUnit = %q", m.SystemdUnit)
+	}
+}
+
+func TestVerify_ApacheDefaultAllowPaths(t *testing.T) {
+	got := defaultAllowPathsForTarget(spec.TargetApache)
+	want := []string{"/opt/apache", "/var/lib/apache", "/var/log/apache"}
+	if len(got) != len(want) {
+		t.Fatalf("defaultAllowPathsForTarget(apache) = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("defaultAllowPathsForTarget(apache) = %v, want %v", got, want)
+		}
+	}
+}
+
+func TestVerify_ApacheCrossTargetRunnerModeRejected(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	root := apacheRoot(t)
+
+	t.Run("apache + catalina", func(t *testing.T) {
+		p := validApachePayload(t, root, spec.RunnerModeDirect)
+		p.RunnerMode = spec.RunnerModeCatalina
+		raw := signManifest(t, priv, p)
+		if _, err := Verify(raw, pub, baseOptions([]string{root})); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+
+	tomcatRoot, _ := testRoots(t)
+	t.Run("tomcat + direct", func(t *testing.T) {
+		p := validTomcatPayload(t, tomcatRoot)
+		p.RunnerMode = spec.RunnerModeDirect
+		raw := signManifest(t, priv, p)
+		if _, err := Verify(raw, pub, baseOptions([]string{tomcatRoot})); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+}
+
+func TestVerify_ApacheFieldValidation(t *testing.T) {
+	root := apacheRoot(t)
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	sign := func(p spec.ManifestPayload) []byte { return signManifest(t, priv, p) }
+	opts := baseOptions([]string{root})
+
+	t.Run("missing apache_server_root", func(t *testing.T) {
+		p := validApachePayload(t, root, spec.RunnerModeDirect)
+		p.ApacheServerRoot = ""
+		if _, err := Verify(sign(p), pub, opts); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+
+	t.Run("missing apache_conf", func(t *testing.T) {
+		p := validApachePayload(t, root, spec.RunnerModeDirect)
+		p.ApacheConf = ""
+		if _, err := Verify(sign(p), pub, opts); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+
+	t.Run("leading dash apache_server_root", func(t *testing.T) {
+		p := validApachePayload(t, root, spec.RunnerModeDirect)
+		p.ApacheServerRoot = "-rf"
+		if _, err := Verify(sign(p), pub, opts); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+
+	t.Run("apache_server_root outside allowlist", func(t *testing.T) {
+		p := validApachePayload(t, root, spec.RunnerModeDirect)
+		p.ApacheServerRoot = "/etc/evil"
+		if _, err := Verify(sign(p), pub, opts); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+
+	t.Run("systemd requires systemd_unit", func(t *testing.T) {
+		p := validApachePayload(t, root, spec.RunnerModeSystemd)
+		p.SystemdUnit = ""
+		if _, err := Verify(sign(p), pub, opts); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+
+	t.Run("direct forbids systemd_unit", func(t *testing.T) {
+		p := validApachePayload(t, root, spec.RunnerModeDirect)
+		p.SystemdUnit = "httpd.service"
+		if _, err := Verify(sign(p), pub, opts); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+
+	t.Run("catalina_base forbidden for apache", func(t *testing.T) {
+		p := validApachePayload(t, root, spec.RunnerModeDirect)
+		p.CatalinaBase = root
+		if _, err := Verify(sign(p), pub, opts); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+
+	t.Run("nginx fields forbidden for apache", func(t *testing.T) {
+		p := validApachePayload(t, root, spec.RunnerModeDirect)
+		p.NginxPrefix = "/opt/nginx/etc"
+		if _, err := Verify(sign(p), pub, opts); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+
+	t.Run("apache fields forbidden for nginx", func(t *testing.T) {
+		nRoot := nginxRoot(t)
+		p := validNginxPayload(t, nRoot, spec.RunnerModeDirect)
+		p.ApacheServerRoot = "/opt/apache/etc"
+		raw := signManifest(t, priv, p)
+		if _, err := Verify(raw, pub, baseOptions([]string{nRoot})); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+
+	t.Run("apache fields forbidden for tomcat", func(t *testing.T) {
+		tomcatRoot, _ := testRoots(t)
+		p := validTomcatPayload(t, tomcatRoot)
+		p.ApacheServerRoot = "/opt/apache/etc"
+		raw := signManifest(t, priv, p)
+		if _, err := Verify(raw, pub, baseOptions([]string{tomcatRoot})); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+
+	t.Run("unknown field rejected for apache manifest too", func(t *testing.T) {
+		p := validApachePayload(t, root, spec.RunnerModeDirect)
+		raw := sign(p)
+		var generic map[string]interface{}
+		if err := json.Unmarshal(raw, &generic); err != nil {
+			t.Fatal(err)
+		}
+		generic["unexpected_field"] = "x"
+		tampered, err := json.Marshal(generic)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Verify(tampered, pub, opts); err == nil {
+			t.Fatal("expected error for unknown field, got nil")
+		}
+	})
+}

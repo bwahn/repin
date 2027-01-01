@@ -11,6 +11,7 @@ const (
 	TargetTomcat TargetKind = "tomcat"
 	TargetJDK    TargetKind = "jdk"
 	TargetNginx  TargetKind = "nginx"
+	TargetApache TargetKind = "apache"
 )
 
 // RunnerMode selects how the service is stopped/started around a swap.
@@ -19,8 +20,9 @@ type RunnerMode string
 const (
 	RunnerModeSystemd  RunnerMode = "systemd"
 	RunnerModeCatalina RunnerMode = "catalina"
-	// RunnerModeDirect is nginx-only: stop/swap/start driven directly via
-	// the nginx binary's own -s stop / -p/-c start argv (no systemd unit).
+	// RunnerModeDirect is nginx/apache-only: stop/swap/start driven
+	// directly via the nginx binary's own -s stop / -p/-c start argv, or
+	// the httpd binary's own -k stop / -k start argv (no systemd unit).
 	RunnerModeDirect RunnerMode = "direct"
 )
 
@@ -34,7 +36,7 @@ const (
 
 // Exit codes, per docs/architecture.md "Exit codes".
 const (
-	ExitSuccess            = 0
+	ExitSuccess             = 0
 	ExitValidationOrRefused = 1
 	ExitRolledBack          = 2
 	ExitCriticalFailure     = 3
@@ -83,24 +85,32 @@ type HealthcheckSpec struct {
 // appends trimmed before Ed25519 sign/verify, per
 // docs/manifest-schema.md "Canonicalization rule".
 type ManifestPayload struct {
-	TaskID           string       `json:"task_id"`
-	Target           TargetKind   `json:"target"`
-	SymlinkPath      string       `json:"symlink_path"`
-	CatalinaBase     string       `json:"catalina_base,omitempty"`
-	ServiceName      string       `json:"service_name"`
-	RunnerMode       RunnerMode   `json:"runner_mode"`
+	TaskID       string     `json:"task_id"`
+	Target       TargetKind `json:"target"`
+	SymlinkPath  string     `json:"symlink_path"`
+	CatalinaBase string     `json:"catalina_base,omitempty"`
+	ServiceName  string     `json:"service_name"`
+	RunnerMode   RunnerMode `json:"runner_mode"`
 	// NginxPrefix, NginxConf, and SystemdUnit are nginx-only (target ==
 	// "nginx"); omitted/ignored for "tomcat" and "jdk". NginxPrefix/
 	// NginxConf back the fixed `nginx -p <prefix> -c <conf>` argv used for
 	// preflight ("-t"), stop ("-s stop"), and start; SystemdUnit is the
 	// unit name used when runner_mode == "systemd".
-	NginxPrefix      string       `json:"nginx_prefix,omitempty"`
-	NginxConf        string       `json:"nginx_conf,omitempty"`
-	SystemdUnit      string       `json:"systemd_unit,omitempty"`
-	Artifact         ArtifactSpec `json:"artifact"`
+	NginxPrefix string `json:"nginx_prefix,omitempty"`
+	NginxConf   string `json:"nginx_conf,omitempty"`
+	// ApacheServerRoot and ApacheConf are apache-only (target ==
+	// "apache"); omitted/ignored for every other target. They back the
+	// fixed `httpd -d <server_root> -f <conf>` argv used for preflight
+	// ("-t"), stop ("-k stop"), and start ("-k start"); SystemdUnit (below)
+	// is reused for apache's "systemd" runner_mode the same way it is for
+	// nginx.
+	ApacheServerRoot string          `json:"apache_server_root,omitempty"`
+	ApacheConf       string          `json:"apache_conf,omitempty"`
+	SystemdUnit      string          `json:"systemd_unit,omitempty"`
+	Artifact         ArtifactSpec    `json:"artifact"`
 	Healthcheck      HealthcheckSpec `json:"healthcheck"`
-	FatalLogPatterns []string     `json:"fatal_log_patterns"`
-	ExpiresAt        string       `json:"expires_at"`
+	FatalLogPatterns []string        `json:"fatal_log_patterns"`
+	ExpiresAt        string          `json:"expires_at"`
 }
 
 // Manifest wraps the signed payload with its detached signature.
@@ -111,15 +121,15 @@ type Manifest struct {
 
 // InstanceInfo describes one discovered Tomcat or JDK instance.
 type InstanceInfo struct {
-	PID                  int          `json:"pid,omitempty"`
-	JavaHome             string       `json:"java_home"`
-	CatalinaHome         string       `json:"catalina_home,omitempty"`
-	CatalinaBase         string       `json:"catalina_base,omitempty"`
-	ResolvedJavaHome     string       `json:"resolved_java_home"`
-	ResolvedCatalinaHome string       `json:"resolved_catalina_home,omitempty"`
-	JVMVersion           string       `json:"jvm_version,omitempty"`
-	Status               LayoutStatus `json:"status"`
-	UnmanagedReason      string       `json:"unmanaged_reason,omitempty"`
+	PID                  int               `json:"pid,omitempty"`
+	JavaHome             string            `json:"java_home"`
+	CatalinaHome         string            `json:"catalina_home,omitempty"`
+	CatalinaBase         string            `json:"catalina_base,omitempty"`
+	ResolvedJavaHome     string            `json:"resolved_java_home"`
+	ResolvedCatalinaHome string            `json:"resolved_catalina_home,omitempty"`
+	JVMVersion           string            `json:"jvm_version,omitempty"`
+	Status               LayoutStatus      `json:"status"`
+	UnmanagedReason      string            `json:"unmanaged_reason,omitempty"`
 	MaskedConfigSnippets map[string]string `json:"masked_config_snippets,omitempty"`
 }
 
@@ -145,18 +155,18 @@ type StateFile struct {
 // SnapshotMetadata is written to snapshots/<timestamp>-<task-id>/metadata.json
 // before a swap, referencing (not copying) the previous version directory.
 type SnapshotMetadata struct {
-	TaskID               string   `json:"task_id"`
-	Timestamp            string   `json:"timestamp"`
-	PreviousTargetPath   string   `json:"previous_target_path"`
-	ManifestSnapshotPath string   `json:"manifest_snapshot_path"`
-	PreRestartLogOffset  int64    `json:"pre_restart_log_offset"`
+	TaskID               string `json:"task_id"`
+	Timestamp            string `json:"timestamp"`
+	PreviousTargetPath   string `json:"previous_target_path"`
+	ManifestSnapshotPath string `json:"manifest_snapshot_path"`
+	PreRestartLogOffset  int64  `json:"pre_restart_log_offset"`
 }
 
 // ExecutionResult is the outcome of running a subcommand.
 type ExecutionResult struct {
-	ExitCode     int    `json:"exit_code"`
-	Status       string `json:"status"`
-	Phase        string `json:"phase"`
-	Message      string `json:"message"`
+	ExitCode      int    `json:"exit_code"`
+	Status        string `json:"status"`
+	Phase         string `json:"phase"`
+	Message       string `json:"message"`
 	MaskedLogTail string `json:"masked_log_tail,omitempty"`
 }

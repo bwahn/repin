@@ -216,9 +216,9 @@ func isWithinAllowed(resolved string, allowRoots []string) bool {
 
 // resolveAllowRoots resolves paths for allowlist containment checks. If
 // paths is empty, it falls back to target's adapter-registered defaults
-// (internal/adapter.DefaultAllowPaths) — tomcat/nginx each get their own;
-// jdk has no registered adapter and keeps the historical hardcoded tomcat
-// triple, matching internal/manifest's defaultAllowPathsForTarget.
+// (internal/adapter.DefaultAllowPaths) — tomcat/nginx/apache each get their
+// own; jdk has no registered adapter and keeps the historical hardcoded
+// tomcat triple, matching internal/manifest's defaultAllowPathsForTarget.
 func resolveAllowRoots(paths []string, target spec.TargetKind) []string {
 	if len(paths) == 0 {
 		if dp, err := adapter.DefaultAllowPaths(adapter.Target(target)); err == nil {
@@ -344,6 +344,56 @@ func nginxPreflight(ctx context.Context, req swapper.ApplyRequest) error {
 	return nil
 }
 
+// apachePreflightTimeout mirrors nginxPreflightTimeout exactly (same 15s
+// cap rationale, same "never extends a parent's tighter deadline" note).
+const apachePreflightTimeout = 15 * time.Second
+
+// apachePreflight is wired (alongside nginxPreflight) as
+// swapper.Dependencies.Preflight. For any non-apache target it is a no-op
+// (nil error), leaving tomcat/jdk/nginx apply behavior unchanged. For
+// target=apache it runs the fixed `httpd -d <server_root> -f <conf> -t`
+// argv (never "-S" or "-D DUMP_*", which would dump vhost/module/define
+// details) against the newly-staged binary, before Stop/Swap are ever
+// called, with stderr captured and masked line-by-line before being
+// surfaced in the returned error. apachectl is never invoked: it is a
+// shell wrapper on many distros, and this package calls the real httpd
+// binary directly.
+func apachePreflight(ctx context.Context, req swapper.ApplyRequest) error {
+	if req.Target != spec.TargetApache {
+		return nil
+	}
+	argv, err := adapter.ApachePreflightArgs(req.ApacheServerRoot, req.ApacheConf)
+	if err != nil {
+		return err
+	}
+	bin := filepath.Join(req.NewVersionDir, "bin", "httpd")
+	if err := adapter.ValidateApacheBinary(bin); err != nil {
+		return err
+	}
+
+	pctx, cancel := context.WithTimeout(ctx, apachePreflightTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(pctx, bin, argv...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("httpd -t failed: %v: %s", err, masker.MaskText(strings.TrimRight(stderr.String(), "\n")))
+	}
+	return nil
+}
+
+// applyPreflight runs every target's own Preflight gate in turn. Each of
+// nginxPreflight/apachePreflight is a no-op for every target but its own,
+// so composing them here is equivalent to dispatching on req.Target, without
+// duplicating that dispatch.
+func applyPreflight(ctx context.Context, req swapper.ApplyRequest) error {
+	if err := nginxPreflight(ctx, req); err != nil {
+		return err
+	}
+	return apachePreflight(ctx, req)
+}
+
 // ---- apply ----
 
 func runApply(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -441,6 +491,8 @@ func runApply(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		RunnerMode:       m.RunnerMode,
 		NginxPrefix:      m.NginxPrefix,
 		NginxConf:        m.NginxConf,
+		ApacheServerRoot: m.ApacheServerRoot,
+		ApacheConf:       m.ApacheConf,
 		SystemdUnit:      m.SystemdUnit,
 		NewVersionDir:    stageResult.VersionDir,
 		ManifestRaw:      raw,
@@ -449,7 +501,7 @@ func runApply(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		HealthTimeout:    timeout,
 		LogPath:          logPath,
 	}
-	deps := swapper.Dependencies{StateDir: *stateDir, Preflight: nginxPreflight}
+	deps := swapper.Dependencies{StateDir: *stateDir, Preflight: applyPreflight}
 	if effectiveAllowPaths != nil {
 		deps.AllowPaths = effectiveAllowPaths
 	}
@@ -524,6 +576,8 @@ func runRollback(ctx context.Context, args []string, stdout, stderr io.Writer) i
 		RunnerMode:       m.RunnerMode,
 		NginxPrefix:      m.NginxPrefix,
 		NginxConf:        m.NginxConf,
+		ApacheServerRoot: m.ApacheServerRoot,
+		ApacheConf:       m.ApacheConf,
 		SystemdUnit:      m.SystemdUnit,
 		Healthcheck:      m.Healthcheck,
 		FatalLogPatterns: m.FatalLogPatterns,
