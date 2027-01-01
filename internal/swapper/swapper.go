@@ -67,6 +67,16 @@ type Dependencies struct {
 	Health        HealthChecker
 	HealthOptions health.Options
 	Clock         func() time.Time
+
+	// Preflight is an optional fail-closed gate run by Apply after basic
+	// request/path validation, strictly before any state is mutated
+	// (before the snapshot is written, before in_progress is recorded,
+	// and before Stop/Swap). If nil, Apply behaves exactly as before. If
+	// it returns an error, Apply returns a normal pre-stop refusal (exit
+	// 1, not auto-rollback or manual-intervention): no snapshot or
+	// in_progress marker is written and Stop/Swap are never called. The
+	// error is masked before being returned.
+	Preflight func(ctx context.Context, req ApplyRequest) error
 }
 
 func (d Dependencies) withDefaults() Dependencies {
@@ -199,6 +209,12 @@ func Apply(ctx context.Context, req ApplyRequest, deps Dependencies) spec.Execut
 
 	if prevTargetClean == newTargetClean {
 		return spec.ExecutionResult{ExitCode: spec.ExitSuccess, Status: "noop", Phase: "swap", Message: "target already at requested version"}
+	}
+
+	if deps.Preflight != nil {
+		if err := deps.Preflight(ctx, req); err != nil {
+			return refused("preflight", err.Error())
+		}
 	}
 
 	ts := deps.Clock().UTC().Format("20060102T150405Z")

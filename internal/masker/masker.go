@@ -35,8 +35,10 @@ var sensitiveKeySuffixes = []string{
 }
 
 // sensitiveExtensions are never opened/read at all; their contents are
-// skipped entirely, not masked.
-var sensitiveExtensions = []string{".key", ".pem", ".jks", ".p12", ".pfx"}
+// skipped entirely, not masked. ".htpasswd"/".htdigest" are whole-filename
+// suffixes (Apache/Nginx basic/digest auth credential files), matched the
+// same way as a normal extension.
+var sensitiveExtensions = []string{".key", ".pem", ".jks", ".p12", ".pfx", ".htpasswd", ".htdigest"}
 
 // IsSensitiveFile reports whether path has an extension whose contents must
 // never be read (private keys, certificates, keystores).
@@ -245,6 +247,35 @@ func maskBearerBasic(text string) string {
 	})
 }
 
+// sensitiveValueDirectiveRe matches Nginx/Apache directives whose single
+// value argument is itself credential-shaped and must be redacted in full:
+// Nginx `ssl_certificate_key`/`ssl_password_file`, Apache (case-insensitive)
+// `SSLCertificateKeyFile`/`AuthUserFile`/`AuthDigestFile`. Plain
+// `ssl_certificate`/`SSLCertificateFile` (public cert paths) are
+// deliberately not matched.
+var sensitiveValueDirectiveRe = regexp.MustCompile(`(?i)^(\s*)(ssl_certificate_key|ssl_password_file|sslcertificatekeyfile|authuserfile|authdigestfile)(\s+)([^\s;]+)(;?\s*)$`)
+
+func maskValueDirective(line string) string {
+	m := sensitiveValueDirectiveRe.FindStringSubmatch(line)
+	if m == nil {
+		return line
+	}
+	return m[1] + m[2] + m[3] + Redacted + m[5]
+}
+
+// authHeaderDirectiveRe matches Nginx `proxy_set_header Authorization ...;`
+// and Apache `RequestHeader <action> Authorization ...` directives, whose
+// trailing header value (often quoted) must be redacted.
+var authHeaderDirectiveRe = regexp.MustCompile(`(?i)^(\s*(?:proxy_set_header\s+Authorization|RequestHeader\s+\S+\s+Authorization)\s+)(.+?)(;?\s*)$`)
+
+func maskAuthHeaderDirective(line string) string {
+	m := authHeaderDirectiveRe.FindStringSubmatch(line)
+	if m == nil {
+		return line
+	}
+	return m[1] + maskQuotedOrBareValue(m[2]) + m[3]
+}
+
 // jdbcUserinfoRe matches a URL userinfo credential, e.g. //user:pass@host.
 var jdbcUserinfoRe = regexp.MustCompile(`//([\w.-]+):([^@\s"'<>]+)@`)
 
@@ -285,6 +316,8 @@ func MaskLine(line string) string {
 	}
 	line = maskBearerBasic(line)
 	line = maskEmbeddedCredentials(line)
+	line = maskValueDirective(line)
+	line = maskAuthHeaderDirective(line)
 	line = maskInlineKV(line)
 	return line
 }

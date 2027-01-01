@@ -24,6 +24,9 @@ func TestIsSensitiveFile(t *testing.T) {
 		{"sh not sensitive", "/opt/tomcat/bin/setenv.sh", false},
 		{"no extension", "/opt/tomcat/bin/catalina", false},
 		{"no extension with key word", "/opt/tomcat/bin/keyfile", false},
+		{"htpasswd", "/etc/nginx/.htpasswd", true},
+		{"htdigest", "/etc/apache2/.htdigest", true},
+		{"uppercase htpasswd", "/etc/nginx/.HTPASSWD", true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -348,6 +351,58 @@ func TestMaskLine(t *testing.T) {
 			name:       "harmless lookalike inline key untouched",
 			in:         "maxThreads=200 tokenTimeoutSec=300 passwordExpiryDays=90",
 			wantHas:    []string{"maxThreads=200", "tokenTimeoutSec=300", "passwordExpiryDays=90"},
+		},
+		{
+			name:       "nginx ssl_certificate_key directive",
+			in:         "    ssl_certificate_key /etc/nginx/ssl/FAKE_DEMO_KEY.key;",
+			wantHas:    []string{"ssl_certificate_key " + redacted + ";"},
+			wantNotHas: []string{"FAKE_DEMO_KEY"},
+		},
+		{
+			name:       "nginx ssl_password_file directive",
+			in:         "ssl_password_file /etc/nginx/ssl/FAKE_PASSFILE;",
+			wantHas:    []string{"ssl_password_file " + redacted + ";"},
+			wantNotHas: []string{"FAKE_PASSFILE"},
+		},
+		{
+			name:       "nginx proxy_set_header Authorization directive",
+			in:         `proxy_set_header Authorization "Bearer FAKE_PROXY_TOKEN_DO_NOT_USE";`,
+			wantHas:    []string{`proxy_set_header Authorization "` + redacted + `";`},
+			wantNotHas: []string{"FAKE_PROXY_TOKEN_DO_NOT_USE"},
+		},
+		{
+			name:       "apache SSLCertificateKeyFile directive",
+			in:         "SSLCertificateKeyFile /etc/httpd/ssl/FAKE_DEMO_KEY.key",
+			wantHas:    []string{"SSLCertificateKeyFile " + redacted},
+			wantNotHas: []string{"FAKE_DEMO_KEY"},
+		},
+		{
+			name:       "apache AuthUserFile directive",
+			in:         "AuthUserFile /etc/httpd/FAKE_HTPASSWD_PATH/.htpasswd",
+			wantHas:    []string{"AuthUserFile " + redacted},
+			wantNotHas: []string{"FAKE_HTPASSWD_PATH"},
+		},
+		{
+			name:       "apache AuthDigestFile directive case-insensitive",
+			in:         "authdigestfile /etc/httpd/FAKE_HTDIGEST_PATH/.htdigest",
+			wantHas:    []string{"authdigestfile " + redacted},
+			wantNotHas: []string{"FAKE_HTDIGEST_PATH"},
+		},
+		{
+			name:       "apache RequestHeader Authorization directive",
+			in:         `RequestHeader set Authorization "Basic FAKE_BASIC_DO_NOT_USE"`,
+			wantHas:    []string{`RequestHeader set Authorization "` + redacted + `"`},
+			wantNotHas: []string{"FAKE_BASIC_DO_NOT_USE"},
+		},
+		{
+			name:       "benign nginx ssl_certificate untouched",
+			in:         "ssl_certificate /etc/nginx/fullchain.pem;",
+			wantHas:    []string{"ssl_certificate /etc/nginx/fullchain.pem;"},
+		},
+		{
+			name:       "benign apache SSLCertificateFile untouched",
+			in:         "SSLCertificateFile /etc/httpd/cert.pem",
+			wantHas:    []string{"SSLCertificateFile /etc/httpd/cert.pem"},
 		},
 	}
 	for _, c := range cases {

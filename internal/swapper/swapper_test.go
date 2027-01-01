@@ -149,6 +149,80 @@ func TestApplyHappyPath(t *testing.T) {
 	}
 }
 
+func TestApplyPreflightNilKeepsExistingBehavior(t *testing.T) {
+	env := newTestEnv(t)
+	runner := &fakeRunner{}
+	hc := &fakeHealth{results: []health.Result{{Status: health.StatusHealthy}}}
+	deps := env.deps(runner, hc)
+	deps.Preflight = nil
+
+	res := Apply(context.Background(), env.applyRequest(), deps)
+	if res.ExitCode != spec.ExitSuccess {
+		t.Fatalf("exit code = %d, want 0: %+v", res.ExitCode, res)
+	}
+	if len(runner.stopCalls) != 1 || len(runner.startCalls) != 1 {
+		t.Fatalf("runner calls = %+v, want one stop and one start", runner)
+	}
+}
+
+func TestApplyPreflightFailureBlocksSwap(t *testing.T) {
+	env := newTestEnv(t)
+	runner := &fakeRunner{}
+	deps := env.deps(runner, &fakeHealth{})
+	var preflightCalled bool
+	deps.Preflight = func(ctx context.Context, req ApplyRequest) error {
+		preflightCalled = true
+		return errors.New("preflight boom password=FAKE_SECRET_DO_NOT_USE")
+	}
+
+	res := Apply(context.Background(), env.applyRequest(), deps)
+	if !preflightCalled {
+		t.Fatal("Preflight was not invoked")
+	}
+	if res.ExitCode != spec.ExitValidationOrRefused {
+		t.Fatalf("exit code = %d, want 1 (pre-stop refusal): %+v", res.ExitCode, res)
+	}
+	if res.Phase != "preflight" {
+		t.Fatalf("phase = %q, want %q", res.Phase, "preflight")
+	}
+	if strings.Contains(res.Message, "FAKE_SECRET_DO_NOT_USE") {
+		t.Fatalf("preflight error not masked: %q", res.Message)
+	}
+	if len(runner.stopCalls) != 0 || len(runner.startCalls) != 0 {
+		t.Fatalf("runner invoked despite failing preflight: %+v", runner)
+	}
+	target, err := os.Readlink(env.symlinkPath)
+	if err != nil || target != env.v1 {
+		t.Fatalf("symlink changed despite failing preflight: target=%q err=%v", target, err)
+	}
+	if _, err := os.Stat(filepath.Join(env.stateDir, "state.json")); !os.IsNotExist(err) {
+		t.Fatalf("state.json written after failing preflight (stat err=%v), want no in_progress marker ever recorded", err)
+	}
+}
+
+func TestApplyPreflightSuccessProceedsToSwap(t *testing.T) {
+	env := newTestEnv(t)
+	runner := &fakeRunner{}
+	hc := &fakeHealth{results: []health.Result{{Status: health.StatusHealthy}}}
+	deps := env.deps(runner, hc)
+	var preflightCalled bool
+	deps.Preflight = func(ctx context.Context, req ApplyRequest) error {
+		preflightCalled = true
+		return nil
+	}
+
+	res := Apply(context.Background(), env.applyRequest(), deps)
+	if !preflightCalled {
+		t.Fatal("Preflight was not invoked")
+	}
+	if res.ExitCode != spec.ExitSuccess {
+		t.Fatalf("exit code = %d, want 0: %+v", res.ExitCode, res)
+	}
+	if len(runner.stopCalls) != 1 || len(runner.startCalls) != 1 || hc.calls != 1 {
+		t.Fatalf("runner/health calls = stop:%d start:%d health:%d, want 1/1/1", len(runner.stopCalls), len(runner.startCalls), hc.calls)
+	}
+}
+
 func TestApplyLockContention(t *testing.T) {
 	env := newTestEnv(t)
 	lockPath := filepath.Join(env.stateDir, "lock")
