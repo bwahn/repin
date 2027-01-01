@@ -369,10 +369,11 @@ func runRollback(ctx context.Context, deps Dependencies, params targetParams, me
 			// socket even though the HTTP healthcheck failed (e.g. a 404
 			// on /health): stop it before swapping back, or the old
 			// binary's subsequent start races it for the same port. For
-			// apache, directApacheStop already tolerates an already-
-			// exited process or a missing pidfile (returning nil), so
-			// this only actually fails (escalating to rollback_failed,
-			// exit 3) when a live httpd master refuses to stop.
+			// both nginx and apache, directNginxStop/directApacheStop
+			// already tolerate an already-exited process or a missing
+			// pidfile (returning nil), so this only actually fails
+			// (escalating to rollback_failed, exit 3) when a live
+			// nginx/httpd master refuses to stop.
 			if err := deps.Runner.Stop(ctx, runnerEnvFor(params)); err != nil {
 				return fail(fmt.Sprintf("pre-rollback stop failed: %v", err))
 			}
@@ -764,36 +765,46 @@ func runFixed(ctx context.Context, env RunnerEnv, action string) error {
 	return cmd.Run()
 }
 
-// nginxStopPIDWaitTimeout bounds how long directNginxStop polls for the old
-// nginx master PID to disappear after `nginx -s stop` returns 0, before
-// returning to the caller (and thus to the symlink swap / start step) —
-// avoiding an "Address already in use" race on the subsequent start.
-const nginxStopPIDWaitTimeout = 10 * time.Second
+// stopPIDWaitTimeout bounds how long directNginxStop/directApacheStop poll
+// for the old master PID to disappear after the fixed `-s stop`/`-k stop`
+// argv returns 0, before returning to the caller (and thus to the symlink
+// swap / start step) — avoiding an "Address already in use" race on the
+// subsequent start.
+const stopPIDWaitTimeout = 10 * time.Second
 
-// nginxStopPIDPollInterval is the poll interval used while waiting for the
-// nginx master PID to disappear.
-const nginxStopPIDPollInterval = 100 * time.Millisecond
+// stopPIDPollInterval is the poll interval used while waiting for the
+// nginx/apache master PID to disappear.
+const stopPIDPollInterval = 100 * time.Millisecond
 
-// directNginxStop runs the fixed `nginx -s stop` argv, then — best effort —
-// polls for the previously-recorded master PID to exit before returning, so
-// the caller's subsequent symlink swap + start do not race the still-
-// shutting-down old master for the listening socket. Per docs/architecture
-// (swap ordering), stop -> swap -> start is used instead of reload, which
-// would keep the old master binary running.
-func directNginxStop(ctx context.Context, env RunnerEnv) error {
-	pidPath := filepath.Join(env.NginxPrefix, "logs", "nginx.pid")
-	pid, pidErr := readNginxPID(pidPath)
+// pidAlive reports whether pid is still alive via a zero-signal kill(2).
+// EPERM is explicitly treated as still alive: EPERM means the process
+// exists but this process lacks permission to signal it, never that it has
+// exited (only ESRCH, or any other lookup failure, means that). Shared by
+// both the nginx and apache direct-mode stop paths.
+func pidAlive(pid int) bool {
+	err := syscall.Kill(pid, 0)
+	return err == nil || err == syscall.EPERM
+}
 
-	if err := runFixed(ctx, env, "stop"); err != nil {
-		return err
+// waitForPIDExit polls, at pollInterval, for pid to stop existing (via
+// pidAlive), for up to timeout, bounded by ctx. EPERM is treated as still
+// alive (never as exited); only ESRCH (or any other kill(2) failure) means
+// the process is gone.
+func waitForPIDExit(ctx context.Context, pid int, timeout, pollInterval time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		if !pidAlive(pid) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("swapper: pid %d still running after %s", pid, timeout)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pollInterval):
+		}
 	}
-
-	if pidErr != nil {
-		// No PID file (e.g. nginx was not already running): nothing to
-		// wait for.
-		return nil
-	}
-	return waitForPIDExit(ctx, pid, nginxStopPIDWaitTimeout, nginxStopPIDPollInterval)
 }
 
 // readNginxPID reads and parses a nginx-style PID file (a single integer,
@@ -810,47 +821,6 @@ func readNginxPID(path string) (int, error) {
 	return pid, nil
 }
 
-// waitForPIDExit polls, at pollInterval, for pid to stop existing (checked
-// via a zero-signal kill(2), which reports ESRCH once the process is gone
-// without actually signaling it), for up to timeout, bounded by ctx.
-func waitForPIDExit(ctx context.Context, pid int, timeout, pollInterval time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	for {
-		if err := syscall.Kill(pid, 0); err != nil {
-			// ESRCH (or any other error, e.g. EPERM across a PID reuse
-			// boundary) means the original process is no longer
-			// signalable by us: treat it as exited.
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("swapper: nginx master pid %d still running after %s", pid, timeout)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(pollInterval):
-		}
-	}
-}
-
-// apacheStopPIDWaitTimeout and apacheStopPIDPollInterval mirror the nginx
-// direct-stop poll bounds exactly, per docs/architecture.md (swap ordering):
-// stop -> swap -> start, never "graceful"/"restart".
-const (
-	apacheStopPIDWaitTimeout  = 10 * time.Second
-	apacheStopPIDPollInterval = 100 * time.Millisecond
-)
-
-// apachePIDAlive reports whether pid is still alive via a zero-signal
-// kill(2). Unlike waitForPIDExit's nginx-era treatment of every error as
-// "exited", EPERM here is explicitly treated as still alive: EPERM means
-// the process exists but this process lacks permission to signal it, never
-// that it has exited (only ESRCH, or any other lookup failure, means that).
-func apachePIDAlive(pid int) bool {
-	err := syscall.Kill(pid, 0)
-	return err == nil || err == syscall.EPERM
-}
-
 // readApachePID reads and parses an apache-style PID file (a single
 // integer, optionally followed by whitespace/newline).
 func readApachePID(path string) (int, error) {
@@ -863,6 +833,37 @@ func readApachePID(path string) (int, error) {
 		return 0, fmt.Errorf("swapper: invalid apache pid file %q", path)
 	}
 	return pid, nil
+}
+
+// directNginxStop runs the fixed `nginx -s stop` argv, then — best effort —
+// polls for the previously-recorded master PID to exit before returning, so
+// the caller's subsequent symlink swap + start do not race the still-
+// shutting-down old master for the listening socket. Per docs/architecture
+// (swap ordering), stop -> swap -> start is used instead of reload, which
+// would keep the old master binary running.
+//
+// If no pidfile exists, or the pid it names is no longer alive, the
+// instance is treated as already stopped and `nginx -s stop` is never run:
+// calling stop against an already-stopped nginx instance fails ("nginx:
+// [error] open() ... failed (2: No such file or directory)"), which would
+// otherwise escalate a rollback's pre-rollback stop from a tolerated
+// already-stopped state into a rollback_failed (exit 3) — this tolerance is
+// what keeps that case at the normal auto-rollback exit code (2). This
+// mirrors directApacheStop's tolerance exactly; it applies to non-rollback
+// direct stop too, since an already-stopped (or never-started) nginx ahead
+// of a fresh `apply` is not a genuine permission error or a hung process —
+// only a live, signalable PID is ever left for `nginx -s stop` to act on.
+func directNginxStop(ctx context.Context, env RunnerEnv) error {
+	pidPath := filepath.Join(env.NginxPrefix, "logs", "nginx.pid")
+	pid, pidErr := readNginxPID(pidPath)
+	if pidErr != nil || !pidAlive(pid) {
+		return nil
+	}
+
+	if err := runFixed(ctx, env, "stop"); err != nil {
+		return err
+	}
+	return waitForPIDExit(ctx, pid, stopPIDWaitTimeout, stopPIDPollInterval)
 }
 
 // directApacheStop runs the fixed `httpd -k stop` argv, then — best effort
@@ -883,33 +884,12 @@ func readApachePID(path string) (int, error) {
 func directApacheStop(ctx context.Context, env RunnerEnv) error {
 	pidPath := filepath.Join(env.ApacheServerRoot, "logs", "httpd.pid")
 	pid, pidErr := readApachePID(pidPath)
-	if pidErr != nil || !apachePIDAlive(pid) {
+	if pidErr != nil || !pidAlive(pid) {
 		return nil
 	}
 
 	if err := runFixed(ctx, env, "stop"); err != nil {
 		return err
 	}
-	return waitForApachePIDExit(ctx, pid, apacheStopPIDWaitTimeout, apacheStopPIDPollInterval)
-}
-
-// waitForApachePIDExit polls, at pollInterval, for pid to stop existing, for
-// up to timeout, bounded by ctx. EPERM is treated as still alive (never as
-// exited); only ESRCH (or any other kill(2) failure) means the process is
-// gone.
-func waitForApachePIDExit(ctx context.Context, pid int, timeout, pollInterval time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	for {
-		if !apachePIDAlive(pid) {
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("swapper: apache httpd pid %d still running after %s", pid, timeout)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(pollInterval):
-		}
-	}
+	return waitForPIDExit(ctx, pid, stopPIDWaitTimeout, stopPIDPollInterval)
 }

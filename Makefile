@@ -1,4 +1,4 @@
-.PHONY: build test test-race vet lint demo-up demo-down demo-walkthrough
+.PHONY: build test test-race vet lint demo-up demo-down demo-walkthrough demo-walkthrough-nginx demo-walkthrough-apache
 
 build:
 	CGO_ENABLED=0 go build -o bin/repin-agent ./cmd/repin-agent
@@ -28,3 +28,9 @@ demo-down:
 
 demo-walkthrough:
 	bash deploy/demo/walkthrough.sh
+
+demo-walkthrough-nginx:
+	bash deploy/demo/nginx-walkthrough.sh
+
+demo-walkthrough-apache:
+	bash deploy/demo/apache-walkthrough.sh

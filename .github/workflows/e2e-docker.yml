@@ -1,0 +1,55 @@
+name: e2e-docker
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Tomcat E2E walkthrough
+        run: bash deploy/demo/walkthrough.sh
+
+      - name: Tomcat demo lab logs
+        if: always()
+        run: docker compose -f deploy/demo/docker-compose.yml logs --no-color || true
+
+      - name: Tomcat demo lab teardown
+        if: always()
+        run: docker compose -f deploy/demo/docker-compose.yml down -v || true
+
+      - name: Nginx E2E walkthrough
+        run: bash deploy/demo/nginx-walkthrough.sh
+
+      - name: Nginx demo lab logs
+        if: always()
+        run: docker compose -f deploy/demo/docker-compose.yml logs --no-color nginx-managed nginx-unmanaged || true
+
+      - name: Nginx demo lab teardown
+        if: always()
+        run: docker compose -f deploy/demo/docker-compose.yml down -v || true
+
+      - name: Apache E2E walkthrough
+        run: bash deploy/demo/apache-walkthrough.sh
+
+      - name: Apache demo lab logs
+        if: always()
+        run: docker compose -f deploy/demo/docker-compose.yml logs --no-color apache-managed apache-unmanaged || true
+
+      - name: Apache demo lab teardown
+        if: always()
+        run: docker compose -f deploy/demo/docker-compose.yml down -v || true

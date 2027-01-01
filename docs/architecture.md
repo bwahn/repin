@@ -2,7 +2,7 @@
 
 ## Scope boundary
 
-v0.1 is `repin-agent`: a local CLI with four subcommands — `scan`, `verify`, `apply`, `rollback` — plus a Docker demo lab. It manages exactly two runtimes: Apache Tomcat and the JDK.
+v0.1 is `repin-agent`: a local CLI with four subcommands — `scan`, `verify`, `apply`, `rollback` — plus a Docker demo lab. It manages four runtime targets: Apache Tomcat, the JDK, nginx, and the Apache HTTP Server (httpd).
 
 `repin-agent` is invoked one-shot, either by a human or by an external scheduler (cron, systemd timer). There is no daemon or background polling loop inside the binary in v0.1; "pull-based" means the agent pulls a manifest/artifact when *invoked*, not that it runs continuously.
 

@@ -820,7 +820,7 @@ func TestDirectApacheStopWaitsForPIDExit(t *testing.T) {
 	// Fake httpd binary: a synthetic test fixture (not a production
 	// shell-out) that simulates `httpd -k stop` returning 0 immediately
 	// while the real master process lingers briefly, exercising exactly
-	// the race waitForApachePIDExit guards against.
+	// the race waitForPIDExit guards against.
 	script := "#!/bin/sh\nexit 0\n"
 	if err := os.WriteFile(filepath.Join(bin, "httpd"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -896,10 +896,55 @@ func TestDirectApacheStopToleratesMissingPidfile(t *testing.T) {
 
 func TestApachePIDAliveTreatsEPERMAsAlive(t *testing.T) {
 	// PID 1 (init/launchd) exists but this test process cannot signal it:
-	// kill(1, 0) returns EPERM, which apachePIDAlive must treat as alive,
-	// never as exited.
-	if !apachePIDAlive(1) {
-		t.Fatal("apachePIDAlive(1): want true (EPERM must be treated as still alive), got false")
+	// kill(1, 0) returns EPERM, which pidAlive (shared by both the nginx and
+	// apache direct-stop paths) must treat as alive, never as exited.
+	if !pidAlive(1) {
+		t.Fatal("pidAlive(1): want true (EPERM must be treated as still alive), got false")
+	}
+}
+
+// TestDirectNginxStopToleratesMissingPidfile mirrors
+// TestDirectApacheStopToleratesMissingPidfile: during a rollback's
+// pre-rollback stop, an already-crashed nginx (or one that never started,
+// leaving no pidfile) must be treated as already stopped, not as a stop
+// failure — otherwise auto-rollback would wrongly escalate from exit 2 to
+// exit 3.
+func TestDirectNginxStopToleratesMissingPidfile(t *testing.T) {
+	dir := t.TempDir()
+	home := filepath.Join(dir, "home")
+	prefix := filepath.Join(dir, "etc")
+	sbin := filepath.Join(home, "sbin")
+	if err := os.MkdirAll(sbin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A nginx binary that would fail if actually invoked (simulating "nginx:
+	// [error] open() ... failed"), to prove directNginxStop never runs it
+	// when there is no live pid to stop.
+	script := "#!/bin/sh\necho 'nginx: [error] open() \"/etc/nginx.pid\" failed' >&2\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(sbin, "nginx"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	env := RunnerEnv{
+		Mode:        spec.RunnerModeDirect,
+		Target:      spec.TargetNginx,
+		ServiceName: "nginx",
+		NginxHome:   home,
+		NginxPrefix: prefix,
+		NginxConf:   filepath.Join(prefix, "nginx.conf"),
+	}
+
+	if err := directNginxStop(context.Background(), env); err != nil {
+		t.Fatalf("directNginxStop with no pidfile must tolerate already-stopped, got: %v", err)
+	}
+}
+
+// TestNginxPIDAliveTreatsEPERMAsAlive mirrors
+// TestApachePIDAliveTreatsEPERMAsAlive, confirming the same shared pidAlive
+// helper nginx's direct-stop path relies on.
+func TestNginxPIDAliveTreatsEPERMAsAlive(t *testing.T) {
+	if !pidAlive(1) {
+		t.Fatal("pidAlive(1): want true (EPERM must be treated as still alive), got false")
 	}
 }
 

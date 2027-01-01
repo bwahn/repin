@@ -7,6 +7,11 @@
 작성, scan/apply/rollback 시나리오까지 한 번에 실행하고 각 단계의 exit code를
 narrate합니다.
 
+nginx(`make demo-walkthrough-nginx`, `deploy/demo/nginx-walkthrough.sh`)와
+apache(`make demo-walkthrough-apache`, `deploy/demo/apache-walkthrough.sh`)도
+동일한 구조의 자동화 스크립트를 제공하며, 세 타깃(Tomcat/nginx/apache) 모두
+`.github/workflows/e2e-docker.yml` CI 워크플로우에서 push/PR마다 실행됩니다.
+
 ## Prerequisites
 
 - Docker / Docker Compose
