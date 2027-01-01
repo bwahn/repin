@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bwahn/repin/internal/adapter"
 	"github.com/bwahn/repin/pkg/spec"
 )
 
@@ -61,7 +62,11 @@ type Options struct {
 }
 
 func defaultAllowPaths() []string {
-	return []string{"/opt/tomcat", "/opt/java", "/var/lib/tomcat"}
+	paths, err := adapter.DefaultAllowPaths(adapter.TargetTomcat)
+	if err != nil {
+		panic(err) // unreachable: TargetTomcat is always registered
+	}
+	return paths
 }
 
 func (o Options) withDefaults() Options {

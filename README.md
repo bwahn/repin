@@ -25,12 +25,15 @@ production hosts.
   recorded, repin leaves `in_progress` set (`stop_failed` / `swap_failed`) and
   exits `3` for operator inspection — it does **not** auto-rollback in that
   case. An explicit `rollback` is required.
-- The allowed-path prod default is `/opt/tomcat`, `/opt/java`,
-  `/var/lib/tomcat` (see [`internal/artifact`](internal/artifact) and
-  [`internal/swapper`](internal/swapper)). Demo/tests may add paths only via
-  an explicit, repeatable `--allow-path` flag — never via an environment
-  variable alone. Every path is resolved with `filepath.EvalSymlinks` before
-  allowlist containment is checked.
+- `scan` and `verify` fall back to the prod default allowlist —
+  `/opt/tomcat`, `/opt/java`, `/var/lib/tomcat` (see
+  [`internal/inventory`](internal/inventory) and
+  [`internal/manifest`](internal/manifest)) — when `--allow-path` is
+  omitted. `apply` and `rollback` have **no default**: `internal/artifact`
+  and `internal/swapper` fail closed on an empty allowlist, so every `apply`
+  and `rollback` invocation must pass `--allow-path` explicitly (repeated,
+  once per allowed root). Every path is resolved with `filepath.EvalSymlinks`
+  before allowlist containment is checked.
 
 ## Safety Model
 

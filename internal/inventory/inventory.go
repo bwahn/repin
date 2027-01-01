@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bwahn/repin/internal/adapter"
 	"github.com/bwahn/repin/internal/masker"
 	"github.com/bwahn/repin/pkg/spec"
 )
@@ -59,7 +60,11 @@ type Config struct {
 }
 
 func defaultAllowPaths() []string {
-	return []string{"/opt/tomcat", "/opt/java", "/var/lib/tomcat"}
+	paths, err := adapter.DefaultAllowPaths(adapter.TargetTomcat)
+	if err != nil {
+		panic(err) // unreachable: TargetTomcat is always registered
+	}
+	return paths
 }
 
 // ScanResult is the outcome of a Scan: the spec.HostInventory plus

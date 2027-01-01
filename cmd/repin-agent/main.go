@@ -312,7 +312,7 @@ func runApply(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 	effectiveAllowPaths := []string(allowPaths)
 	if len(effectiveAllowPaths) == 0 {
-		effectiveAllowPaths = nil // let manifest/swapper/artifact apply their own prod defaults
+		effectiveAllowPaths = nil // manifest applies its own prod default; artifact/swapper have none and fail closed
 	}
 
 	// TOCTOU-safe: the manifest is read into memory exactly once, and these

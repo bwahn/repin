@@ -120,7 +120,7 @@ If the process is killed mid-swap, or a service restart hangs:
 
 ## Allowed path rules & MANAGED vs UNMANAGED classification
 
-- Explicit allowlist, prod default: `/opt/tomcat`, `/opt/java`, `/var/lib/tomcat`. Demo/tests may add paths only via an explicit `--allow-path` flag — never via an environment variable alone.
+- Explicit allowlist, prod default: `/opt/tomcat`, `/opt/java`, `/var/lib/tomcat`. `scan`/`verify` (`internal/inventory`/`internal/manifest`) apply this default when `--allow-path` is omitted; `apply`/`rollback` (`internal/artifact`/`internal/swapper`) have no default and fail closed on an empty allowlist, so those commands always require an explicit `--allow-path` (repeatable, once per allowed root). Demo/tests may add paths only via this flag — never via an environment variable alone.
 - Every path is resolved with `filepath.EvalSymlinks` before being checked for containment in the allowlist. Paths that resolve outside the allowlist, that contain `..` traversal, or whose resolution reveals a symlink escape are rejected.
 
 **MANAGED**: the runtime path that repin owns and swaps (`CATALINA_HOME` for Tomcat, `JAVA_HOME` for JDK) is itself a symlink, and it resolves inside the allowlist; **and**, for Tomcat, `CATALINA_BASE` is a distinct, ordinary (non-symlink) directory, also inside the allowlist, containing the expected `conf/`, `webapps/`, `logs/`, `bin/setenv.sh` layout.
