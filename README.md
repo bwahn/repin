@@ -1,8 +1,9 @@
 # repin
 
-A zero-SSH, pull-based runtime upgrader for Apache Tomcat and the JDK: a single
-static Go binary (`CGO_ENABLED=0`, stdlib-only) that performs atomic symlink
-upgrades and automatic rollback of Tomcat/JDK layouts.
+A zero-SSH, pull-based runtime upgrader for Apache Tomcat, the JDK, and
+nginx: a single static Go binary (`CGO_ENABLED=0`, stdlib-only) that
+performs atomic symlink upgrades and automatic rollback of Tomcat/JDK/nginx
+layouts.
 
 ## Status & Known v0.1 Limitations
 
@@ -25,15 +26,31 @@ production hosts.
   recorded, repin leaves `in_progress` set (`stop_failed` / `swap_failed`) and
   exits `3` for operator inspection — it does **not** auto-rollback in that
   case. An explicit `rollback` is required.
-- `scan` and `verify` fall back to the prod default allowlist —
-  `/opt/tomcat`, `/opt/java`, `/var/lib/tomcat` (see
-  [`internal/inventory`](internal/inventory) and
-  [`internal/manifest`](internal/manifest)) — when `--allow-path` is
-  omitted. `apply` and `rollback` have **no default**: `internal/artifact`
-  and `internal/swapper` fail closed on an empty allowlist, so every `apply`
-  and `rollback` invocation must pass `--allow-path` explicitly (repeated,
-  once per allowed root). Every path is resolved with `filepath.EvalSymlinks`
-  before allowlist containment is checked.
+- `scan` and `verify` fall back to a per-target prod default allowlist when
+  `--allow-path` is omitted — `/opt/tomcat`, `/opt/java`, `/var/lib/tomcat`
+  for `target: "tomcat"`/`"jdk"`, or `/opt/nginx`, `/var/lib/nginx`,
+  `/var/log/nginx` for `target: "nginx"` (see
+  [`internal/adapter`](internal/adapter) and
+  [`internal/manifest`](internal/manifest)). **`-allow-path` is required on
+  every `apply` and `rollback` invocation** (repeated, once per allowed
+  root): `internal/artifact` and `internal/swapper` have no default and
+  fail closed on an empty allowlist when it is omitted. `apply`'s own
+  pre-stage `classifyManaged` check is the one exception — when
+  `--allow-path` is omitted there, it still falls back to the target's
+  default allowlist above (the same one `scan`/`verify` use), purely to
+  decide MANAGED/UNMANAGED; it never widens what `internal/artifact` or
+  `internal/swapper` will accept. Every path is resolved with
+  `filepath.EvalSymlinks` before allowlist containment is checked.
+- nginx's standard layout keeps the immutable, repin-owned
+  `symlink_path` under `/opt/nginx/versions/<version>/` (holding
+  `sbin/nginx` and a version-scoped webroot) separate from the external,
+  unversioned `nginx_prefix`/`nginx_conf` (e.g. under `/var/lib/nginx/`) —
+  repin only ever swaps the version directory, never the prefix/conf
+  themselves.
+- Non-goals for the nginx adapter, same as tomcat/jdk: no OS package
+  (`apt`/`dnf`) upgrade path, and no `nginx -s reload`-based binary
+  upgrade — `reload` keeps the old master binary running, so repin always
+  does `stop` -> swap -> `start`.
 
 ## Safety Model
 

@@ -6,6 +6,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
@@ -14,12 +15,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/bwahn/repin/internal/adapter"
 	"github.com/bwahn/repin/internal/artifact"
 	"github.com/bwahn/repin/internal/inventory"
 	"github.com/bwahn/repin/internal/manifest"
@@ -211,9 +214,18 @@ func isWithinAllowed(resolved string, allowRoots []string) bool {
 	return false
 }
 
-func resolveAllowRoots(paths []string) []string {
+// resolveAllowRoots resolves paths for allowlist containment checks. If
+// paths is empty, it falls back to target's adapter-registered defaults
+// (internal/adapter.DefaultAllowPaths) — tomcat/nginx each get their own;
+// jdk has no registered adapter and keeps the historical hardcoded tomcat
+// triple, matching internal/manifest's defaultAllowPathsForTarget.
+func resolveAllowRoots(paths []string, target spec.TargetKind) []string {
 	if len(paths) == 0 {
-		paths = []string{"/opt/tomcat", "/opt/java", "/var/lib/tomcat"}
+		if dp, err := adapter.DefaultAllowPaths(adapter.Target(target)); err == nil {
+			paths = dp
+		} else {
+			paths = []string{"/opt/tomcat", "/opt/java", "/var/lib/tomcat"}
+		}
 	}
 	out := make([]string, 0, len(paths))
 	for _, p := range paths {
@@ -246,7 +258,7 @@ func missingBaseLayout(base string) []string {
 // target described by a verified manifest, checking live filesystem state
 // that verify (a pure allowlist/string check) never touches.
 func classifyManaged(p spec.ManifestPayload, allowPaths []string) (spec.LayoutStatus, string) {
-	allowRoots := resolveAllowRoots(allowPaths)
+	allowRoots := resolveAllowRoots(allowPaths, p.Target)
 
 	fi, err := os.Lstat(p.SymlinkPath)
 	if err != nil {
@@ -288,6 +300,48 @@ func classifyManaged(p spec.ManifestPayload, allowPaths []string) (spec.LayoutSt
 		return spec.LayoutUnmanaged, "missing required CATALINA_BASE layout: " + strings.Join(missing, ", ")
 	}
 	return spec.LayoutManaged, ""
+}
+
+// nginxPreflightTimeout bounds how long nginxPreflight's `nginx -t` run may
+// take. swapper.Dependencies.Preflight runs strictly before any state
+// mutation but while apply's flock is already held, so this must stay
+// short and bounded; context.WithTimeout against ctx already caps the
+// effective deadline at whichever is sooner of this value or a tighter
+// deadline ctx may already carry (context.WithDeadline never extends a
+// parent's deadline), satisfying "cap at 15s if parent ctx has no tighter
+// deadline" without extra branching.
+const nginxPreflightTimeout = 15 * time.Second
+
+// nginxPreflight is wired as swapper.Dependencies.Preflight. For any
+// non-nginx target it is a no-op (nil error), leaving tomcat/jdk apply
+// behavior unchanged. For target=nginx it runs the fixed `nginx -t -p
+// <prefix> -c <conf>` argv (never "-T", which would dump full config
+// contents) against the newly-staged binary, before Stop/Swap are ever
+// called, with stderr captured and masked line-by-line before being
+// surfaced in the returned error.
+func nginxPreflight(ctx context.Context, req swapper.ApplyRequest) error {
+	if req.Target != spec.TargetNginx {
+		return nil
+	}
+	argv, err := adapter.NginxPreflightArgs(req.NginxPrefix, req.NginxConf)
+	if err != nil {
+		return err
+	}
+	bin := filepath.Join(req.NewVersionDir, "sbin", "nginx")
+	if err := adapter.ValidateNginxBinary(bin); err != nil {
+		return err
+	}
+
+	pctx, cancel := context.WithTimeout(ctx, nginxPreflightTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(pctx, bin, argv...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("nginx -t failed: %v: %s", err, masker.MaskText(strings.TrimRight(stderr.String(), "\n")))
+	}
+	return nil
 }
 
 // ---- apply ----
@@ -385,6 +439,9 @@ func runApply(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		JavaHome:         *javaHome,
 		ServiceName:      m.ServiceName,
 		RunnerMode:       m.RunnerMode,
+		NginxPrefix:      m.NginxPrefix,
+		NginxConf:        m.NginxConf,
+		SystemdUnit:      m.SystemdUnit,
 		NewVersionDir:    stageResult.VersionDir,
 		ManifestRaw:      raw,
 		Healthcheck:      m.Healthcheck,
@@ -392,7 +449,7 @@ func runApply(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		HealthTimeout:    timeout,
 		LogPath:          logPath,
 	}
-	deps := swapper.Dependencies{StateDir: *stateDir}
+	deps := swapper.Dependencies{StateDir: *stateDir, Preflight: nginxPreflight}
 	if effectiveAllowPaths != nil {
 		deps.AllowPaths = effectiveAllowPaths
 	}
@@ -465,6 +522,9 @@ func runRollback(ctx context.Context, args []string, stdout, stderr io.Writer) i
 		JavaHome:         *javaHome,
 		ServiceName:      m.ServiceName,
 		RunnerMode:       m.RunnerMode,
+		NginxPrefix:      m.NginxPrefix,
+		NginxConf:        m.NginxConf,
+		SystemdUnit:      m.SystemdUnit,
 		Healthcheck:      m.Healthcheck,
 		FatalLogPatterns: m.FatalLogPatterns,
 		HealthTimeout:    timeout,

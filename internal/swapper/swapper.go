@@ -14,10 +14,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/bwahn/repin/internal/adapter"
 	"github.com/bwahn/repin/internal/health"
 	"github.com/bwahn/repin/internal/masker"
 	"github.com/bwahn/repin/pkg/spec"
@@ -41,10 +43,21 @@ var ErrLockContention = errors.New("swapper: lock held by another process")
 // field here is ever assembled into a shell string.
 type RunnerEnv struct {
 	Mode         spec.RunnerMode
+	Target       spec.TargetKind
 	ServiceName  string
 	CatalinaHome string
 	CatalinaBase string
 	JavaHome     string
+
+	// NginxHome, NginxPrefix, NginxConf, and SystemdUnit are nginx-only
+	// (Target == spec.TargetNginx); zero-valued otherwise. NginxHome is
+	// the stable repin-owned symlink (the same path before and after
+	// swap, analogous to CatalinaHome), used to locate the nginx binary
+	// at <NginxHome>/sbin/nginx.
+	NginxHome   string
+	NginxPrefix string
+	NginxConf   string
+	SystemdUnit string
 }
 
 // Runner stops and starts the managed service using fixed argv only.
@@ -107,13 +120,22 @@ type targetParams struct {
 	JavaHome     string
 	ServiceName  string
 	RunnerMode   spec.RunnerMode
+	NginxPrefix  string
+	NginxConf    string
+	SystemdUnit  string
 }
 
 func runnerEnvFor(p targetParams) RunnerEnv {
-	env := RunnerEnv{Mode: p.RunnerMode, ServiceName: p.ServiceName, CatalinaBase: p.CatalinaBase, JavaHome: p.JavaHome}
-	if p.Target == spec.TargetJDK {
+	env := RunnerEnv{Mode: p.RunnerMode, Target: p.Target, ServiceName: p.ServiceName, CatalinaBase: p.CatalinaBase, JavaHome: p.JavaHome}
+	switch p.Target {
+	case spec.TargetJDK:
 		env.JavaHome = p.SymlinkPath
-	} else {
+	case spec.TargetNginx:
+		env.NginxHome = p.SymlinkPath
+		env.NginxPrefix = p.NginxPrefix
+		env.NginxConf = p.NginxConf
+		env.SystemdUnit = p.SystemdUnit
+	default:
 		env.CatalinaHome = p.SymlinkPath
 	}
 	return env
@@ -131,6 +153,9 @@ type ApplyRequest struct {
 	JavaHome         string
 	ServiceName      string
 	RunnerMode       spec.RunnerMode
+	NginxPrefix      string
+	NginxConf        string
+	SystemdUnit      string
 	NewVersionDir    string
 	ManifestRaw      []byte
 	Healthcheck      spec.HealthcheckSpec
@@ -140,7 +165,7 @@ type ApplyRequest struct {
 }
 
 func (r ApplyRequest) targetParams() targetParams {
-	return targetParams{r.Target, r.SymlinkPath, r.CatalinaBase, r.JavaHome, r.ServiceName, r.RunnerMode}
+	return targetParams{r.Target, r.SymlinkPath, r.CatalinaBase, r.JavaHome, r.ServiceName, r.RunnerMode, r.NginxPrefix, r.NginxConf, r.SystemdUnit}
 }
 
 // RollbackRequest describes the target identity and healthcheck for a
@@ -153,6 +178,9 @@ type RollbackRequest struct {
 	JavaHome         string
 	ServiceName      string
 	RunnerMode       spec.RunnerMode
+	NginxPrefix      string
+	NginxConf        string
+	SystemdUnit      string
 	Healthcheck      spec.HealthcheckSpec
 	FatalLogPatterns []string
 	HealthTimeout    time.Duration
@@ -160,7 +188,7 @@ type RollbackRequest struct {
 }
 
 func (r RollbackRequest) targetParams() targetParams {
-	return targetParams{r.Target, r.SymlinkPath, r.CatalinaBase, r.JavaHome, r.ServiceName, r.RunnerMode}
+	return targetParams{r.Target, r.SymlinkPath, r.CatalinaBase, r.JavaHome, r.ServiceName, r.RunnerMode, r.NginxPrefix, r.NginxConf, r.SystemdUnit}
 }
 
 // Apply runs stage(already done by caller)->snapshot->swap->healthcheck,
@@ -313,6 +341,16 @@ func runRollback(ctx context.Context, deps Dependencies, params targetParams, me
 	currentClean := strings.TrimRight(current, string(filepath.Separator))
 	prevClean := strings.TrimRight(meta.PreviousTargetPath, string(filepath.Separator))
 	if currentClean != prevClean {
+		if params.Target == spec.TargetNginx {
+			// Unlike a crashed JVM (tomcat/jdk), the new nginx master may
+			// still be alive and bound to the listening socket even
+			// though the HTTP healthcheck failed (e.g. a 404 on
+			// /health): stop it before swapping back, or the old
+			// binary's subsequent start races it for the same port.
+			if err := deps.Runner.Stop(ctx, runnerEnvFor(params)); err != nil {
+				return fail(fmt.Sprintf("pre-rollback stop failed: %v", err))
+			}
+		}
 		if err := atomicSymlinkSwap(params.SymlinkPath, prevClean); err != nil {
 			return fail(fmt.Sprintf("rollback swap failed: %v", err))
 		}
@@ -575,6 +613,22 @@ func BuildArgv(env RunnerEnv, action string) (bin string, argv []string, environ
 	}
 	switch env.Mode {
 	case spec.RunnerModeSystemd:
+		if env.Target == spec.TargetNginx {
+			// nginx systemd mode runs two separate steps (stop, then
+			// start after the binary swap) rather than tomcat/jdk's
+			// single restart, because the binary under the unit must
+			// change between the two, per the "direct" mode rationale.
+			switch action {
+			case "stop", "start":
+			default:
+				return "", nil, nil, fmt.Errorf("swapper: unknown action %q", action)
+			}
+			argv, err = adapter.SystemdArgs(action, env.SystemdUnit)
+			if err != nil {
+				return "", nil, nil, err
+			}
+			return "systemctl", argv, os.Environ(), nil
+		}
 		if action == "stop" {
 			return "", nil, nil, nil
 		}
@@ -582,6 +636,29 @@ func BuildArgv(env RunnerEnv, action string) (bin string, argv []string, environ
 			return "", nil, nil, fmt.Errorf("swapper: unknown action %q", action)
 		}
 		return "systemctl", []string{"restart", env.ServiceName}, os.Environ(), nil
+	case spec.RunnerModeDirect:
+		if env.Target != spec.TargetNginx {
+			return "", nil, nil, fmt.Errorf("swapper: runner_mode %q is nginx-only", spec.RunnerModeDirect)
+		}
+		if env.NginxHome == "" {
+			return "", nil, nil, errors.New("swapper: direct mode requires NginxHome")
+		}
+		bin = filepath.Join(env.NginxHome, "sbin", "nginx")
+		switch action {
+		case "stop":
+			argv, err = adapter.NginxStopArgs(env.NginxPrefix, env.NginxConf)
+		case "start":
+			argv, err = adapter.NginxStartArgs(env.NginxPrefix, env.NginxConf)
+		default:
+			return "", nil, nil, fmt.Errorf("swapper: unknown action %q", action)
+		}
+		if err != nil {
+			return "", nil, nil, err
+		}
+		if err := adapter.ValidateNginxBinary(bin); err != nil {
+			return "", nil, nil, err
+		}
+		return bin, argv, os.Environ(), nil
 	case spec.RunnerModeCatalina:
 		if env.CatalinaHome == "" {
 			return "", nil, nil, errors.New("swapper: catalina mode requires CatalinaHome")
@@ -611,6 +688,9 @@ func BuildArgv(env RunnerEnv, action string) (bin string, argv []string, environ
 type execRunner struct{}
 
 func (execRunner) Stop(ctx context.Context, env RunnerEnv) error {
+	if env.Target == spec.TargetNginx && env.Mode == spec.RunnerModeDirect {
+		return directNginxStop(ctx, env)
+	}
 	return runFixed(ctx, env, "stop")
 }
 
@@ -629,4 +709,73 @@ func runFixed(ctx context.Context, env RunnerEnv, action string) error {
 	cmd := exec.CommandContext(ctx, bin, argv...)
 	cmd.Env = environ
 	return cmd.Run()
+}
+
+// nginxStopPIDWaitTimeout bounds how long directNginxStop polls for the old
+// nginx master PID to disappear after `nginx -s stop` returns 0, before
+// returning to the caller (and thus to the symlink swap / start step) —
+// avoiding an "Address already in use" race on the subsequent start.
+const nginxStopPIDWaitTimeout = 10 * time.Second
+
+// nginxStopPIDPollInterval is the poll interval used while waiting for the
+// nginx master PID to disappear.
+const nginxStopPIDPollInterval = 100 * time.Millisecond
+
+// directNginxStop runs the fixed `nginx -s stop` argv, then — best effort —
+// polls for the previously-recorded master PID to exit before returning, so
+// the caller's subsequent symlink swap + start do not race the still-
+// shutting-down old master for the listening socket. Per docs/architecture
+// (swap ordering), stop -> swap -> start is used instead of reload, which
+// would keep the old master binary running.
+func directNginxStop(ctx context.Context, env RunnerEnv) error {
+	pidPath := filepath.Join(env.NginxPrefix, "logs", "nginx.pid")
+	pid, pidErr := readNginxPID(pidPath)
+
+	if err := runFixed(ctx, env, "stop"); err != nil {
+		return err
+	}
+
+	if pidErr != nil {
+		// No PID file (e.g. nginx was not already running): nothing to
+		// wait for.
+		return nil
+	}
+	return waitForPIDExit(ctx, pid, nginxStopPIDWaitTimeout, nginxStopPIDPollInterval)
+}
+
+// readNginxPID reads and parses a nginx-style PID file (a single integer,
+// optionally followed by whitespace/newline).
+func readNginxPID(path string) (int, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || pid <= 0 {
+		return 0, fmt.Errorf("swapper: invalid nginx pid file %q", path)
+	}
+	return pid, nil
+}
+
+// waitForPIDExit polls, at pollInterval, for pid to stop existing (checked
+// via a zero-signal kill(2), which reports ESRCH once the process is gone
+// without actually signaling it), for up to timeout, bounded by ctx.
+func waitForPIDExit(ctx context.Context, pid int, timeout, pollInterval time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		if err := syscall.Kill(pid, 0); err != nil {
+			// ESRCH (or any other error, e.g. EPERM across a PID reuse
+			// boundary) means the original process is no longer
+			// signalable by us: treat it as exited.
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("swapper: nginx master pid %d still running after %s", pid, timeout)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pollInterval):
+		}
+	}
 }

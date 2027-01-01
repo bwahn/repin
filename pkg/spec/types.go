@@ -10,6 +10,7 @@ type TargetKind string
 const (
 	TargetTomcat TargetKind = "tomcat"
 	TargetJDK    TargetKind = "jdk"
+	TargetNginx  TargetKind = "nginx"
 )
 
 // RunnerMode selects how the service is stopped/started around a swap.
@@ -18,6 +19,9 @@ type RunnerMode string
 const (
 	RunnerModeSystemd  RunnerMode = "systemd"
 	RunnerModeCatalina RunnerMode = "catalina"
+	// RunnerModeDirect is nginx-only: stop/swap/start driven directly via
+	// the nginx binary's own -s stop / -p/-c start argv (no systemd unit).
+	RunnerModeDirect RunnerMode = "direct"
 )
 
 // LayoutStatus classifies whether repin can safely manage an instance.
@@ -85,6 +89,14 @@ type ManifestPayload struct {
 	CatalinaBase     string       `json:"catalina_base,omitempty"`
 	ServiceName      string       `json:"service_name"`
 	RunnerMode       RunnerMode   `json:"runner_mode"`
+	// NginxPrefix, NginxConf, and SystemdUnit are nginx-only (target ==
+	// "nginx"); omitted/ignored for "tomcat" and "jdk". NginxPrefix/
+	// NginxConf back the fixed `nginx -p <prefix> -c <conf>` argv used for
+	// preflight ("-t"), stop ("-s stop"), and start; SystemdUnit is the
+	// unit name used when runner_mode == "systemd".
+	NginxPrefix      string       `json:"nginx_prefix,omitempty"`
+	NginxConf        string       `json:"nginx_conf,omitempty"`
+	SystemdUnit      string       `json:"systemd_unit,omitempty"`
 	Artifact         ArtifactSpec `json:"artifact"`
 	Healthcheck      HealthcheckSpec `json:"healthcheck"`
 	FatalLogPatterns []string     `json:"fatal_log_patterns"`

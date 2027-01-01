@@ -110,6 +110,33 @@ The script prints each fixture's `artifact.version` and `artifact.sha256` for
 use in a manifest with `artifact.local_path` and `--allow-local-artifact`,
 once the manifest schema and CLI are implemented.
 
+## nginx lab
+
+Two more containers exercise the nginx adapter (`runner_mode: "direct"`),
+mirroring the Tomcat managed/unmanaged pair:
+
+| Container | Host port | `/opt/nginx/current` | Classification |
+|---|---|---|---|
+| `nginx-managed` | `127.0.0.1:8083` | symlink | MANAGED |
+| `nginx-unmanaged` | `127.0.0.1:8084` | plain directory | UNMANAGED |
+
+Both ship three `/opt/nginx/versions/<version>/` directories built from this
+same image's own `/usr/sbin/nginx` (so shared libs always match): `1.25.3`
+and `1.25.4` are healthy (each has a `html/health.html`); `1.25.5-fail`
+deliberately omits it, so swapping onto it makes the post-swap `/health`
+healthcheck fail without needing a different nginx build. The external,
+version-independent prefix/conf live under `/var/lib/nginx/instance/`
+(`nginx.conf`, plus a deliberately-broken `broken.conf` for the preflight
+scenario) — never inside a version directory.
+
+Run all six scenarios (scan; unmanaged refusal exit 1; preflight invalid-conf
+failure exit 1; healthy apply exit 0; failing-health auto-rollback exit 2;
+explicit rollback exit 0) in one go:
+
+```sh
+./deploy/demo/nginx-walkthrough.sh
+```
+
 ## Tear down cleanly
 
 ```sh

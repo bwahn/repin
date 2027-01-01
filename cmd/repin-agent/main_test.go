@@ -9,10 +9,12 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/bwahn/repin/internal/manifest"
+	"github.com/bwahn/repin/internal/swapper"
 	"github.com/bwahn/repin/pkg/spec"
 )
 
@@ -226,5 +228,100 @@ func TestRollbackUnknownSnapshotFails(t *testing.T) {
 	}, &stdout, &stderr)
 	if code != 1 {
 		t.Fatalf("rollback of unknown snapshot exit code = %d, want 1; stderr = %s", code, stderr.String())
+	}
+}
+
+// fakeNginxScript builds a synthetic (non-production) fake nginx binary at
+// dir/sbin/nginx for tests: when exitCode is 0 it succeeds silently; when
+// non-zero, it writes stderrText to stderr (simulating `nginx -t`'s
+// validation failure output, including credential-shaped lines that must
+// come back masked) before exiting exitCode.
+func fakeNginxScript(t *testing.T, dir string, exitCode int, stderrText string) {
+	t.Helper()
+	sbin := filepath.Join(dir, "sbin")
+	if err := os.MkdirAll(sbin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\n"
+	if stderrText != "" {
+		script += "cat <<'EOF' >&2\n" + stderrText + "\nEOF\n"
+	}
+	script += "exit " + string(rune('0'+exitCode)) + "\n"
+	if err := os.WriteFile(filepath.Join(sbin, "nginx"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// applyRequestFromFields builds the minimal swapper.ApplyRequest fields
+// nginxPreflight reads: Target (to gate the no-op case), NewVersionDir
+// (where the staged nginx binary is found, at <dir>/sbin/nginx), and
+// NginxPrefix/NginxConf (the fixed `-p`/`-c` argv values).
+func applyRequestFromFields(target spec.TargetKind, newVersionDir, nginxPrefix, nginxConf string) swapper.ApplyRequest {
+	return swapper.ApplyRequest{
+		Target:        target,
+		NewVersionDir: newVersionDir,
+		NginxPrefix:   nginxPrefix,
+		NginxConf:     nginxConf,
+	}
+}
+
+func TestNginxPreflightNoOpForNonNginxTarget(t *testing.T) {
+	if err := nginxPreflight(context.Background(), applyRequestFromFields(spec.TargetTomcat, "", "", "")); err != nil {
+		t.Fatalf("nginxPreflight on a non-nginx target must be a no-op: %v", err)
+	}
+}
+
+func TestNginxPreflightSuccess(t *testing.T) {
+	dir := t.TempDir()
+	fakeNginxScript(t, dir, 0, "")
+	req := applyRequestFromFields(spec.TargetNginx, dir, filepath.Join(dir, "etc"), filepath.Join(dir, "etc", "nginx.conf"))
+	if err := nginxPreflight(context.Background(), req); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestNginxPreflightFailureMasksMultilineStderr(t *testing.T) {
+	dir := t.TempDir()
+	stderrText := "nginx: [emerg] unknown directive\nproxy_set_header Authorization \"Bearer sekrit-token-value\";"
+	fakeNginxScript(t, dir, 1, stderrText)
+	req := applyRequestFromFields(spec.TargetNginx, dir, filepath.Join(dir, "etc"), filepath.Join(dir, "etc", "nginx.conf"))
+
+	err := nginxPreflight(context.Background(), req)
+	if err == nil {
+		t.Fatal("expected error for failing nginx -t, got nil")
+	}
+	if strings.Contains(err.Error(), "sekrit-token-value") {
+		t.Fatalf("preflight error leaked an unmasked secret: %v", err)
+	}
+	if !strings.Contains(err.Error(), "[REDACTED]") {
+		t.Fatalf("expected masked stderr in error, got: %v", err)
+	}
+}
+
+func TestNginxPreflightRespectsTighterParentDeadline(t *testing.T) {
+	dir := t.TempDir()
+	// A fake nginx that sleeps longer than the parent's deadline, so a
+	// tighter parent deadline (not the 15s cap) must be what aborts it.
+	sbin := filepath.Join(dir, "sbin")
+	if err := os.MkdirAll(sbin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\nsleep 5\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(sbin, "nginx"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	req := applyRequestFromFields(spec.TargetNginx, dir, filepath.Join(dir, "etc"), filepath.Join(dir, "etc", "nginx.conf"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	err := nginxPreflight(ctx, req)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected error from the tighter parent deadline, got nil")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("nginxPreflight took %s, want bounded by the parent's 100ms deadline, not the 15s cap", elapsed)
 	}
 }

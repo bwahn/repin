@@ -45,6 +45,54 @@ services:
       retries: 10
       start_period: 20s
 
+  nginx-managed:
+    build:
+      context: ./image/nginx
+      dockerfile: Dockerfile
+      args:
+        LAYOUT: managed
+    image: repin-demo/nginx-managed
+    container_name: repin-demo-nginx-managed
+    environment:
+      NGINX_HOME: /opt/nginx/current
+      NGINX_PREFIX: /var/lib/nginx/instance
+      NGINX_CONF: /var/lib/nginx/instance/nginx.conf
+    ports:
+      - "127.0.0.1:8083:8080"
+    volumes:
+      - repin-state-nginx-managed:/var/lib/repin
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  nginx-unmanaged:
+    build:
+      context: ./image/nginx
+      dockerfile: Dockerfile
+      args:
+        LAYOUT: unmanaged
+    image: repin-demo/nginx-unmanaged
+    container_name: repin-demo-nginx-unmanaged
+    environment:
+      NGINX_HOME: /opt/nginx/current
+      NGINX_PREFIX: /var/lib/nginx/instance
+      NGINX_CONF: /var/lib/nginx/instance/nginx.conf
+    ports:
+      - "127.0.0.1:8084:8080"
+    volumes:
+      - repin-state-nginx-unmanaged:/var/lib/repin
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
 volumes:
   repin-state-managed:
   repin-state-unmanaged:
+  repin-state-nginx-managed:
+  repin-state-nginx-unmanaged:

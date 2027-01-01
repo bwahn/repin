@@ -1,22 +1,33 @@
 # repin manifest schema (v0.1)
 
-A manifest is a single typed JSON document describing one upgrade task for one runtime (Tomcat *or* JDK — never both in one manifest). It contains no shell strings anywhere; every field is a typed value consumed through fixed `exec.Command` argv slices.
+A manifest is a single typed JSON document describing one upgrade task for one runtime (Tomcat, JDK, *or* nginx — never more than one in one manifest). It contains no shell strings anywhere; every field is a typed value consumed through fixed `exec.Command` argv slices.
 
 ## Fields
 
 | Field | Type | Notes |
 |---|---|---|
 | `task_id` | string | Opaque identifier for this task. |
-| `target` | enum: `"tomcat"` \| `"jdk"` | One runtime per manifest (v0.1). A combined Tomcat+JDK upgrade is two manifests applied in a documented sequence (JDK first, then Tomcat, or vice versa, per operator intent) — never a joint schema. |
-| `symlink_path` | string (path) | The repin-owned symlink that gets swapped: `CATALINA_HOME` for `tomcat`, `JAVA_HOME` for `jdk`. Must resolve inside the allowlist. |
-| `catalina_base` | string (path) | Tomcat only; omitted/ignored for `target: "jdk"`. The static instance directory. Must be distinct from `symlink_path`, inside the allowlist, and must not itself be a symlink. |
+| `target` | enum: `"tomcat"` \| `"jdk"` \| `"nginx"` | One runtime per manifest (v0.1). A combined upgrade (e.g. Tomcat+JDK) is multiple manifests applied in a documented sequence, per operator intent — never a joint schema. |
+| `symlink_path` | string (path) | The repin-owned symlink that gets swapped: `CATALINA_HOME` for `tomcat`, `JAVA_HOME` for `jdk`, the nginx install root (standard layout `/opt/nginx/versions/<version>/`, holding `sbin/nginx`) for `nginx`. Must resolve inside the allowlist. |
+| `catalina_base` | string (path) | Tomcat only; omitted/ignored for `target: "jdk"` and `target: "nginx"`. The static instance directory. Must be distinct from `symlink_path`, inside the allowlist, and must not itself be a symlink. |
+| `nginx_prefix` | string (path) | nginx only; omitted/ignored otherwise. The external, unversioned `-p` prefix directory (e.g. under `/var/lib/nginx/`) — never inside `symlink_path`'s version directory. Required for both `runner_mode` values. Must not start with `-`, must be inside the allowlist. |
+| `nginx_conf` | string (path) | nginx only; omitted/ignored otherwise. The external, unversioned `-c` config file. Required for both `runner_mode` values (`direct`'s stop/start and `systemd`'s preflight both need it). Must not start with `-`, must be inside the allowlist. |
+| `systemd_unit` | string | nginx only, and only for `runner_mode: "systemd"`; omitted/ignored otherwise (must be omitted for `runner_mode: "direct"`). Validated against `^[a-zA-Z0-9][a-zA-Z0-9_.@-]*\.service$`, must not start with `-`. |
 | `service_name` | string | Validated against `^[a-zA-Z0-9@_.-]+$`, must not start with `-`. |
-| `runner_mode` | enum: `"systemd"` \| `"catalina"` | Fixed enum. `systemd` maps to the hardcoded argv `["systemctl", "restart", service_name]`, run once, after swap. `catalina` maps to two hardcoded argv invocations run on either side of the symlink swap: `["catalina.sh", "stop"]` is run *before* swap, against the old (still-current) `CATALINA_HOME`, to stop the old JVM cleanly; `["catalina.sh", "start"]` is run *after* swap, against the newly-swapped `CATALINA_HOME`, to start the new JVM. The new version's `catalina.sh` is never used to stop the old JVM. No free-form command field exists anywhere in this schema. |
+| `runner_mode` | enum: `"systemd"` \| `"catalina"` \| `"direct"` | Fixed enum, restricted per target: `tomcat`/`jdk` allow `"systemd"` or `"catalina"`; `nginx` allows `"systemd"` or `"direct"` (never `"catalina"`, never `tomcat`/`jdk` + `"direct"`). `systemd` for `tomcat`/`jdk` maps to the hardcoded argv `["systemctl", "restart", service_name]`, run once, after swap. `catalina` maps to two hardcoded argv invocations run on either side of the symlink swap: `["catalina.sh", "stop"]` is run *before* swap, against the old (still-current) `CATALINA_HOME`, to stop the old JVM cleanly; `["catalina.sh", "start"]` is run *after* swap, against the newly-swapped `CATALINA_HOME`, to start the new JVM. For `nginx`, `direct` maps to two hardcoded `nginx` binary invocations run on either side of the symlink swap — `["-p", nginx_prefix, "-c", nginx_conf, "-s", "stop"]` before, `["-p", nginx_prefix, "-c", nginx_conf]` after (never `-s reload`, which would keep the old master binary running) — and `systemd` for `nginx` maps to two separate `["systemctl", "stop"/"start", systemd_unit]` invocations (never a single `restart`, since the binary must change between them). The new version's binary is never used to stop the old instance. No free-form command field exists anywhere in this schema. |
 | `artifact` | object | Exactly one of `url` or `local_path` must be set (XOR), plus `version` and `sha256`. See "Artifact rules" below. |
 | `healthcheck` | object | At least one of `http` or `log_pattern`. See "Healthcheck rules" below. |
 | `fatal_log_patterns` | array of string | Bounded literal substrings (not regexes). Max count and max length per pattern are enforced at verify time. Default set (always active): `UnsupportedClassVersionError`, `NoSuchMethodError`, `ClassNotFoundException`, `Address already in use`. A manifest may add more within the bound. |
 | `expires_at` | string (RFC3339, UTC) | Manifest is rejected if the current time is at or past this timestamp. |
 | `signature` | string (base64) | Ed25519 signature over the canonical payload. Excluded from the payload it signs. |
+
+### nginx preflight
+
+Before `apply` ever calls `stop`/swap, the newly-staged version's `nginx -t -p <nginx_prefix> -c <nginx_conf>` (never `-T`, which dumps full config contents/paths) is run against the new binary, bounded to a short timeout; any non-zero exit refuses the task (exit `1`) with the running instance left untouched, and stderr is masked line-by-line before being surfaced.
+
+### Non-goals (nginx, same as tomcat/jdk)
+
+No OS package (`apt`/`dnf`) upgrade path, and no `nginx -s reload`-based binary upgrade — `reload` keeps the old master process running on the old binary, so repin always does `stop` -> swap -> `start` instead.
 
 ### Artifact rules
 
@@ -78,4 +89,4 @@ Both the signer and the verifier marshal through the same struct type with the s
 
 ## Explicit ban on shell strings
 
-No field in this schema is, or is ever converted into, a shell string. `repin-agent` contains no `sh -c` or `bash -c` invocation anywhere. All process execution uses `exec.Command` with a fixed argv slice built from the `runner_mode` enum and the validated `service_name` — never through string concatenation or interpolation of manifest-controlled values into a command line.
+No field in this schema is, or is ever converted into, a shell string. `repin-agent` contains no `sh -c` or `bash -c` invocation anywhere. All process execution uses `exec.Command` with a fixed argv slice built from the `runner_mode` enum and the validated `service_name` (tomcat/jdk) or `nginx_prefix`/`nginx_conf`/`systemd_unit` (nginx) — never through string concatenation or interpolation of manifest-controlled values into a command line.

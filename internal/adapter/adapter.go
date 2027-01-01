@@ -11,8 +11,11 @@ import "fmt"
 // Target identifies a supported upgrade target.
 type Target string
 
-// TargetTomcat is the only Target registered in v0.1.
+// TargetTomcat and TargetNginx are the Targets registered in v0.1.
 const TargetTomcat Target = "tomcat"
+
+// TargetNginx identifies the nginx adapter.
+const TargetNginx Target = "nginx"
 
 // Adapter exposes target-specific behavior that would otherwise be
 // duplicated or hardcoded across internal/* packages.
@@ -26,6 +29,7 @@ type Adapter interface {
 
 var registry = map[Target]Adapter{
 	TargetTomcat: tomcatAdapter{},
+	TargetNginx:  nginxAdapter{},
 }
 
 // For returns the Adapter registered for t, or an error if t is unknown or

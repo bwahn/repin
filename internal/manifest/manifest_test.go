@@ -660,3 +660,215 @@ func TestVerify_FatalLogPatterns(t *testing.T) {
 		}
 	})
 }
+
+// nginxRoot resolves an AllowPaths-ready nginx root under a fresh
+// t.TempDir(), mirroring testRoots for tomcat/jdk.
+func nginxRoot(t *testing.T) string {
+	t.Helper()
+	tmp := t.TempDir()
+	root := filepath.Join(tmp, "opt", "nginx")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+func validNginxPayload(t *testing.T, root string, mode spec.RunnerMode) spec.ManifestPayload {
+	t.Helper()
+	symlinkPath := filepath.Join(root, "current")
+	prefix := filepath.Join(root, "etc")
+	if err := os.MkdirAll(symlinkPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(prefix, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := spec.ManifestPayload{
+		TaskID:      "task-nginx-001",
+		Target:      spec.TargetNginx,
+		SymlinkPath: symlinkPath,
+		ServiceName: "nginx",
+		RunnerMode:  mode,
+		NginxPrefix: prefix,
+		NginxConf:   filepath.Join(prefix, "nginx.conf"),
+		Artifact: spec.ArtifactSpec{
+			Version: "1.25.3",
+			URL:     "https://example.test/artifacts/nginx-1.25.3.tar.gz",
+			SHA256:  strings.Repeat("c", 64),
+		},
+		Healthcheck: spec.HealthcheckSpec{
+			HTTP: &spec.HTTPHealthcheck{
+				URL:            "http://127.0.0.1:8083/health",
+				ExpectedStatus: 200,
+				TimeoutSeconds: 30,
+			},
+		},
+		FatalLogPatterns: []string{"emerg"},
+		ExpiresAt:        validExpiry(),
+	}
+	if mode == spec.RunnerModeSystemd {
+		p.SystemdUnit = "repin-demo-nginx.service"
+	}
+	return p
+}
+
+func TestVerify_ValidNginxDirect(t *testing.T) {
+	root := nginxRoot(t)
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	p := validNginxPayload(t, root, spec.RunnerModeDirect)
+	raw := signManifest(t, priv, p)
+
+	m, err := Verify(raw, pub, baseOptions([]string{root}))
+	if err != nil {
+		t.Fatalf("Verify: unexpected error: %v", err)
+	}
+	if m.Target != spec.TargetNginx || m.RunnerMode != spec.RunnerModeDirect {
+		t.Fatalf("unexpected manifest: %+v", m)
+	}
+}
+
+func TestVerify_ValidNginxSystemd(t *testing.T) {
+	root := nginxRoot(t)
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	p := validNginxPayload(t, root, spec.RunnerModeSystemd)
+	raw := signManifest(t, priv, p)
+
+	m, err := Verify(raw, pub, baseOptions([]string{root}))
+	if err != nil {
+		t.Fatalf("Verify: unexpected error: %v", err)
+	}
+	if m.SystemdUnit != "repin-demo-nginx.service" {
+		t.Fatalf("SystemdUnit = %q", m.SystemdUnit)
+	}
+}
+
+func TestVerify_NginxDefaultAllowPaths(t *testing.T) {
+	// With AllowPaths left nil, validatePayload must consult the nginx
+	// adapter's own defaults (/opt/nginx, /var/lib/nginx, /var/log/nginx)
+	// for a nginx-target payload, not tomcat's — checked directly against
+	// the unexported helper since /opt is not writable in this sandbox.
+	got := defaultAllowPathsForTarget(spec.TargetNginx)
+	want := []string{"/opt/nginx", "/var/lib/nginx", "/var/log/nginx"}
+	if len(got) != len(want) {
+		t.Fatalf("defaultAllowPathsForTarget(nginx) = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("defaultAllowPathsForTarget(nginx) = %v, want %v", got, want)
+		}
+	}
+}
+
+func TestVerify_NginxCrossTargetRunnerModeRejected(t *testing.T) {
+	tomcatRoot, _ := testRoots(t)
+	pub, priv, _ := ed25519.GenerateKey(nil)
+
+	t.Run("tomcat + direct", func(t *testing.T) {
+		p := validTomcatPayload(t, tomcatRoot)
+		p.RunnerMode = spec.RunnerModeDirect
+		raw := signManifest(t, priv, p)
+		if _, err := Verify(raw, pub, baseOptions([]string{tomcatRoot})); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+
+	root := nginxRoot(t)
+	t.Run("nginx + catalina", func(t *testing.T) {
+		p := validNginxPayload(t, root, spec.RunnerModeDirect)
+		p.RunnerMode = spec.RunnerModeCatalina
+		raw := signManifest(t, priv, p)
+		if _, err := Verify(raw, pub, baseOptions([]string{root})); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+}
+
+func TestVerify_NginxFieldValidation(t *testing.T) {
+	root := nginxRoot(t)
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	sign := func(p spec.ManifestPayload) []byte { return signManifest(t, priv, p) }
+	opts := baseOptions([]string{root})
+
+	t.Run("missing nginx_prefix", func(t *testing.T) {
+		p := validNginxPayload(t, root, spec.RunnerModeDirect)
+		p.NginxPrefix = ""
+		if _, err := Verify(sign(p), pub, opts); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+
+	t.Run("missing nginx_conf", func(t *testing.T) {
+		p := validNginxPayload(t, root, spec.RunnerModeDirect)
+		p.NginxConf = ""
+		if _, err := Verify(sign(p), pub, opts); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+
+	t.Run("leading dash nginx_prefix", func(t *testing.T) {
+		p := validNginxPayload(t, root, spec.RunnerModeDirect)
+		p.NginxPrefix = "-rf"
+		if _, err := Verify(sign(p), pub, opts); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+
+	t.Run("nginx_prefix outside allowlist", func(t *testing.T) {
+		p := validNginxPayload(t, root, spec.RunnerModeDirect)
+		p.NginxPrefix = "/etc/evil"
+		if _, err := Verify(sign(p), pub, opts); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+
+	t.Run("systemd requires systemd_unit", func(t *testing.T) {
+		p := validNginxPayload(t, root, spec.RunnerModeSystemd)
+		p.SystemdUnit = ""
+		if _, err := Verify(sign(p), pub, opts); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+
+	t.Run("direct forbids systemd_unit", func(t *testing.T) {
+		p := validNginxPayload(t, root, spec.RunnerModeDirect)
+		p.SystemdUnit = "nginx.service"
+		if _, err := Verify(sign(p), pub, opts); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+
+	t.Run("catalina_base forbidden for nginx", func(t *testing.T) {
+		p := validNginxPayload(t, root, spec.RunnerModeDirect)
+		p.CatalinaBase = root
+		if _, err := Verify(sign(p), pub, opts); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+
+	t.Run("nginx fields forbidden for tomcat", func(t *testing.T) {
+		tomcatRoot, _ := testRoots(t)
+		p := validTomcatPayload(t, tomcatRoot)
+		p.NginxPrefix = "/opt/nginx/etc"
+		raw := signManifest(t, priv, p)
+		if _, err := Verify(raw, pub, baseOptions([]string{tomcatRoot})); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+
+	t.Run("unknown field rejected for nginx manifest too", func(t *testing.T) {
+		p := validNginxPayload(t, root, spec.RunnerModeDirect)
+		raw := sign(p)
+		var generic map[string]interface{}
+		if err := json.Unmarshal(raw, &generic); err != nil {
+			t.Fatal(err)
+		}
+		generic["unexpected_field"] = "x"
+		tampered, err := json.Marshal(generic)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Verify(tampered, pub, opts); err == nil {
+			t.Fatal("expected error for unknown field, got nil")
+		}
+	})
+}

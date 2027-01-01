@@ -46,8 +46,11 @@ const (
 // Verify. Every field has a safe default applied by Verify so callers only
 // need to set what they want to override.
 type Options struct {
-	// AllowPaths is the explicit path allowlist. Default
-	// {"/opt/tomcat", "/opt/java", "/var/lib/tomcat"}.
+	// AllowPaths is the explicit path allowlist. If nil, it defaults to
+	// the verified manifest's target's adapter defaults: tomcat/jdk get
+	// {"/opt/tomcat", "/opt/java", "/var/lib/tomcat"}; nginx gets
+	// {"/opt/nginx", "/var/lib/nginx", "/var/log/nginx"} (see
+	// internal/adapter).
 	AllowPaths []string
 	// AllowLocalArtifact gates artifact.local_path. Default false.
 	AllowLocalArtifact bool
@@ -61,18 +64,24 @@ type Options struct {
 	MaxFatalPatternLen int
 }
 
-func defaultAllowPaths() []string {
-	paths, err := adapter.DefaultAllowPaths(adapter.TargetTomcat)
+// defaultAllowPathsForTarget returns target's default path allowlist via
+// internal/adapter. jdk has no registered adapter (it shares tomcat's
+// layout in v0.1), so it falls back to the tomcat adapter's defaults,
+// preserving pre-nginx behavior exactly; nginx gets its own adapter
+// defaults rather than tomcat's paths.
+func defaultAllowPathsForTarget(t spec.TargetKind) []string {
+	at := adapter.TargetTomcat
+	if t == spec.TargetNginx {
+		at = adapter.TargetNginx
+	}
+	paths, err := adapter.DefaultAllowPaths(at)
 	if err != nil {
-		panic(err) // unreachable: TargetTomcat is always registered
+		panic(err) // unreachable: at is always registered
 	}
 	return paths
 }
 
 func (o Options) withDefaults() Options {
-	if o.AllowPaths == nil {
-		o.AllowPaths = defaultAllowPaths()
-	}
 	if o.Now == nil {
 		o.Now = time.Now
 	}
@@ -100,6 +109,9 @@ var canonicalTopLevelKeys = map[string]bool{
 	"catalina_base":      true,
 	"service_name":       true,
 	"runner_mode":        true,
+	"nginx_prefix":       true,
+	"nginx_conf":         true,
+	"systemd_unit":       true,
 	"artifact":           true,
 	"healthcheck":        true,
 	"fatal_log_patterns": true,
@@ -266,12 +278,16 @@ func validatePayload(p *spec.ManifestPayload, o Options) error {
 	}
 
 	switch p.Target {
-	case spec.TargetTomcat, spec.TargetJDK:
+	case spec.TargetTomcat, spec.TargetJDK, spec.TargetNginx:
 	default:
-		return fmt.Errorf("manifest: target %q must be %q or %q", p.Target, spec.TargetTomcat, spec.TargetJDK)
+		return fmt.Errorf("manifest: target %q must be %q, %q, or %q", p.Target, spec.TargetTomcat, spec.TargetJDK, spec.TargetNginx)
 	}
 
-	allowRoots := resolveAllowRoots(o.AllowPaths)
+	allowPaths := o.AllowPaths
+	if allowPaths == nil {
+		allowPaths = defaultAllowPathsForTarget(p.Target)
+	}
+	allowRoots := resolveAllowRoots(allowPaths)
 
 	if _, err := checkAllowlistedPath(p.SymlinkPath, "symlink_path", allowRoots); err != nil {
 		return err
@@ -288,9 +304,22 @@ func validatePayload(p *spec.ManifestPayload, o Options) error {
 		if cleanNoTrailingSlash(p.SymlinkPath) == cleanNoTrailingSlash(p.CatalinaBase) {
 			return errors.New("manifest: catalina_base must be distinct from symlink_path")
 		}
+		if p.NginxPrefix != "" || p.NginxConf != "" || p.SystemdUnit != "" {
+			return errors.New(`manifest: nginx_prefix, nginx_conf, and systemd_unit must be omitted when target is "tomcat"`)
+		}
 	case spec.TargetJDK:
 		if p.CatalinaBase != "" {
 			return errors.New(`manifest: catalina_base must be omitted when target is "jdk"`)
+		}
+		if p.NginxPrefix != "" || p.NginxConf != "" || p.SystemdUnit != "" {
+			return errors.New(`manifest: nginx_prefix, nginx_conf, and systemd_unit must be omitted when target is "jdk"`)
+		}
+	case spec.TargetNginx:
+		if p.CatalinaBase != "" {
+			return errors.New(`manifest: catalina_base must be omitted when target is "nginx"`)
+		}
+		if err := validateNginxFields(p, allowRoots); err != nil {
+			return err
 		}
 	}
 
@@ -298,10 +327,19 @@ func validatePayload(p *spec.ManifestPayload, o Options) error {
 		return fmt.Errorf("manifest: service_name %q is invalid", p.ServiceName)
 	}
 
-	switch p.RunnerMode {
-	case spec.RunnerModeSystemd, spec.RunnerModeCatalina:
+	switch p.Target {
+	case spec.TargetNginx:
+		switch p.RunnerMode {
+		case spec.RunnerModeSystemd, spec.RunnerModeDirect:
+		default:
+			return fmt.Errorf("manifest: runner_mode %q must be %q or %q for target %q", p.RunnerMode, spec.RunnerModeSystemd, spec.RunnerModeDirect, p.Target)
+		}
 	default:
-		return fmt.Errorf("manifest: runner_mode %q must be %q or %q", p.RunnerMode, spec.RunnerModeSystemd, spec.RunnerModeCatalina)
+		switch p.RunnerMode {
+		case spec.RunnerModeSystemd, spec.RunnerModeCatalina:
+		default:
+			return fmt.Errorf("manifest: runner_mode %q must be %q or %q for target %q", p.RunnerMode, spec.RunnerModeSystemd, spec.RunnerModeCatalina, p.Target)
+		}
 	}
 
 	if err := validateArtifact(&p.Artifact, o); err != nil {
@@ -322,6 +360,44 @@ var (
 	versionRe     = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 	sha256Re      = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
+
+// validateNginxFields validates nginx_prefix/nginx_conf/systemd_unit,
+// required for target == "nginx" (nginx_prefix/nginx_conf back the fixed
+// `nginx -p <prefix> -c <conf>` argv used for preflight/stop/start in both
+// runner modes; systemd_unit is required only for runner_mode ==
+// "systemd").
+func validateNginxFields(p *spec.ManifestPayload, allowRoots []string) error {
+	if p.NginxPrefix == "" {
+		return errors.New(`manifest: nginx_prefix is required when target is "nginx"`)
+	}
+	if err := adapter.ValidateNginxPrefix(p.NginxPrefix); err != nil {
+		return fmt.Errorf("manifest: %w", err)
+	}
+	if _, err := checkAllowlistedPath(p.NginxPrefix, "nginx_prefix", allowRoots); err != nil {
+		return err
+	}
+	if p.NginxConf == "" {
+		return errors.New(`manifest: nginx_conf is required when target is "nginx"`)
+	}
+	if err := adapter.ValidateNginxConf(p.NginxConf); err != nil {
+		return fmt.Errorf("manifest: %w", err)
+	}
+	if _, err := checkAllowlistedPath(p.NginxConf, "nginx_conf", allowRoots); err != nil {
+		return err
+	}
+
+	switch p.RunnerMode {
+	case spec.RunnerModeDirect:
+		if p.SystemdUnit != "" {
+			return errors.New(`manifest: systemd_unit must be omitted when runner_mode is "direct"`)
+		}
+	case spec.RunnerModeSystemd:
+		if err := adapter.ValidateSystemdUnit(p.SystemdUnit); err != nil {
+			return fmt.Errorf("manifest: %w", err)
+		}
+	}
+	return nil
+}
 
 func validateArtifact(a *spec.ArtifactSpec, o Options) error {
 	if a.Version == "" || a.Version == "." || !versionRe.MatchString(a.Version) || strings.Contains(a.Version, "..") {

@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -383,6 +385,44 @@ func TestApplyHealthFailureAutoRollback(t *testing.T) {
 	}
 }
 
+// TestNginxAutoRollbackStopsBeforeSwapBack guards against the exact race
+// found against the real Docker nginx demo lab: unlike a crashed JVM
+// (tomcat/jdk), a new nginx master can still be alive and bound to the
+// listening socket even though its HTTP healthcheck failed (e.g. a 404 on
+// /health). If runRollback swaps the symlink back and restarts without
+// first stopping that still-running master, the restart races it for the
+// same port. This only applies to target == nginx; tomcat/jdk are
+// unaffected (matching "Tomcat zero regression").
+func TestNginxAutoRollbackStopsBeforeSwapBack(t *testing.T) {
+	env := newTestEnv(t)
+	runner := &fakeRunner{}
+	hc := &fakeHealth{results: []health.Result{{Status: health.StatusTimeout}, {Status: health.StatusHealthy}}}
+	deps := env.deps(runner, hc)
+
+	req := env.applyRequest()
+	req.Target = spec.TargetNginx
+	req.CatalinaBase = ""
+	req.NginxPrefix = env.appRoot
+	req.NginxConf = filepath.Join(env.appRoot, "nginx.conf")
+
+	res := Apply(context.Background(), req, deps)
+	if res.ExitCode != spec.ExitRolledBack {
+		t.Fatalf("exit code = %d, want %d: %+v", res.ExitCode, spec.ExitRolledBack, res)
+	}
+	// stopCalls: [0] pre-swap stop (normal apply flow), [1] pre-rollback
+	// stop (the fix under test, before swapping the symlink back).
+	if len(runner.stopCalls) != 2 {
+		t.Fatalf("stop calls = %d, want 2 (pre-swap + pre-rollback-swap-back): %+v", len(runner.stopCalls), runner.stopCalls)
+	}
+	if len(runner.startCalls) != 2 {
+		t.Fatalf("start calls = %d, want 2 (post-swap + post-rollback-swap-back): %+v", len(runner.startCalls), runner.startCalls)
+	}
+	target, err := os.Readlink(env.symlinkPath)
+	if err != nil || target != env.v1 {
+		t.Fatalf("symlink target = %q, err=%v, want rolled back to %q", target, err, env.v1)
+	}
+}
+
 func TestApplyRollbackHealthFailure(t *testing.T) {
 	env := newTestEnv(t)
 	runner := &fakeRunner{}
@@ -515,6 +555,161 @@ func TestBuildArgvCatalinaAndSystemd(t *testing.T) {
 		if _, _, _, err := BuildArgv(RunnerEnv{Mode: spec.RunnerModeSystemd, ServiceName: bad}, "start"); err == nil {
 			t.Fatalf("service name %q should be rejected", bad)
 		}
+	}
+}
+
+func TestBuildArgvNginxDirect(t *testing.T) {
+	env := RunnerEnv{Mode: spec.RunnerModeDirect, Target: spec.TargetNginx, ServiceName: "nginx", NginxHome: "/opt/nginx/current", NginxPrefix: "/opt/nginx/etc", NginxConf: "/opt/nginx/etc/nginx.conf"}
+
+	bin, argv, _, err := BuildArgv(env, "stop")
+	if err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	if bin != filepath.Join(env.NginxHome, "sbin", "nginx") {
+		t.Fatalf("bin = %q", bin)
+	}
+	wantStop := []string{"-p", env.NginxPrefix, "-c", env.NginxConf, "-s", "stop"}
+	if !equalArgv(argv, wantStop) {
+		t.Fatalf("stop argv = %v, want %v", argv, wantStop)
+	}
+
+	bin, argv, _, err = BuildArgv(env, "start")
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if bin != filepath.Join(env.NginxHome, "sbin", "nginx") {
+		t.Fatalf("bin = %q", bin)
+	}
+	wantStart := []string{"-p", env.NginxPrefix, "-c", env.NginxConf}
+	if !equalArgv(argv, wantStart) {
+		t.Fatalf("start argv = %v, want %v", argv, wantStart)
+	}
+
+	// direct mode is nginx-only.
+	tomcatEnv := RunnerEnv{Mode: spec.RunnerModeDirect, Target: spec.TargetTomcat, ServiceName: "tomcat"}
+	if _, _, _, err := BuildArgv(tomcatEnv, "start"); err == nil {
+		t.Fatal("expected error: direct mode on a non-nginx target")
+	}
+}
+
+func TestBuildArgvNginxSystemd(t *testing.T) {
+	env := RunnerEnv{Mode: spec.RunnerModeSystemd, Target: spec.TargetNginx, ServiceName: "nginx", SystemdUnit: "repin-demo-nginx.service"}
+
+	bin, argv, _, err := BuildArgv(env, "stop")
+	if err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	if bin != "systemctl" || !equalArgv(argv, []string{"stop", env.SystemdUnit}) {
+		t.Fatalf("stop: bin=%q argv=%v", bin, argv)
+	}
+
+	bin, argv, _, err = BuildArgv(env, "start")
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if bin != "systemctl" || !equalArgv(argv, []string{"start", env.SystemdUnit}) {
+		t.Fatalf("start: bin=%q argv=%v, want no \"restart\" (binary swap happens between stop and start)", bin, argv)
+	}
+
+	// Invalid unit names (leading '-', not matching the .service pattern)
+	// must be rejected before ever reaching systemctl.
+	for _, bad := range []string{"-rf", "nginx", ""} {
+		if _, _, _, err := BuildArgv(RunnerEnv{Mode: spec.RunnerModeSystemd, Target: spec.TargetNginx, ServiceName: "nginx", SystemdUnit: bad}, "start"); err == nil {
+			t.Fatalf("systemd_unit %q should be rejected", bad)
+		}
+	}
+}
+
+func equalArgv(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func TestWaitForPIDExitTimesOut(t *testing.T) {
+	proc := exec.Command("sleep", "2")
+	if err := proc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer proc.Process.Kill()
+	defer proc.Wait()
+
+	err := waitForPIDExit(context.Background(), proc.Process.Pid, 200*time.Millisecond, 20*time.Millisecond)
+	if err == nil {
+		t.Fatal("expected timeout error, got nil")
+	}
+}
+
+func TestWaitForPIDExitSucceedsAfterExit(t *testing.T) {
+	proc := exec.Command("true")
+	if err := proc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := proc.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if err := waitForPIDExit(context.Background(), proc.Process.Pid, time.Second, 10*time.Millisecond); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestDirectNginxStopWaitsForPIDExit(t *testing.T) {
+	dir := t.TempDir()
+	home := filepath.Join(dir, "home")
+	prefix := filepath.Join(dir, "etc")
+	logsDir := filepath.Join(prefix, "logs")
+	sbin := filepath.Join(home, "sbin")
+	for _, d := range []string{sbin, logsDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Fake nginx binary: a synthetic test fixture (not a production
+	// shell-out) that simulates `nginx -s stop` returning 0 immediately
+	// while the real master process lingers briefly, exercising exactly
+	// the race waitForPIDExit guards against.
+	script := "#!/bin/sh\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(sbin, "nginx"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	proc := exec.Command("sleep", "1")
+	if err := proc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// Reap promptly on exit in a goroutine (rather than via a deferred
+	// Wait at the end of the test) so the process table entry actually
+	// disappears when it exits, the same way a real (non-child) nginx
+	// master's PID would stop responding to kill(pid, 0) on exit instead
+	// of lingering as a zombie until some later Wait call.
+	go proc.Wait()
+	pid := proc.Process.Pid
+	if err := os.WriteFile(filepath.Join(logsDir, "nginx.pid"), []byte(strconv.Itoa(pid)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	env := RunnerEnv{
+		Mode:        spec.RunnerModeDirect,
+		Target:      spec.TargetNginx,
+		ServiceName: "nginx",
+		NginxHome:   home,
+		NginxPrefix: prefix,
+		NginxConf:   filepath.Join(prefix, "nginx.conf"),
+	}
+
+	start := time.Now()
+	if err := directNginxStop(context.Background(), env); err != nil {
+		t.Fatalf("directNginxStop: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 500*time.Millisecond {
+		t.Fatalf("directNginxStop returned before the recorded pid exited (after %s); it must poll, not just trust the `-s stop` exit code", elapsed)
 	}
 }
 

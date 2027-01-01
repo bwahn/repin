@@ -5,6 +5,7 @@ dist/
 *.key
 *.pem
 deploy/demo/work/
+deploy/demo/work-nginx/
 .DS_Store
 
 /repin-agent
