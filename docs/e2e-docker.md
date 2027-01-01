@@ -227,11 +227,24 @@ docker compose -f deploy/demo/docker-compose.yml exec tomcat-managed \
 
 `--snapshot-id`를 생략하면 `state.json`에 기록된 활성 스냅샷으로 롤백합니다.
 
-**Known issue**: 이 데모 환경에서는 `apply` 직후 `rollback`을 실행하면
-재현성 있게 `exit=3`(`rollback_failed`)이 납니다. `catalina.out`을 보면 이전
-JVM이 포트(8080/8005)를 아직 내리기 전에 새 프로세스가 같은 포트에 바인드를
-시도해 `Address already in use`가 발생합니다 — `internal/swapper`의 rollback
-stop/start 순서 문제로 추정되며, 아직 원인 조사·수정 전입니다.
+**Known issue**: 이 데모 환경에서는 auto-rollback(`apply`의 exit=2) 직후
+명시적 `rollback`을 실행하면 재현성 있게 `exit=3`(`rollback_failed`)이 납니다.
+`catalina.out`을 보면 이전 JVM이 포트(8080/8005)를 아직 내리기 전에 새
+프로세스가 같은 포트에 바인드를 시도해 `Address already in use`가 발생합니다.
+원인은 `internal/swapper.runRollback`의 idempotent 경로입니다: 심볼릭 링크가
+이미 스냅샷의 `previous_target`과 같으면(이 데모처럼 auto-rollback이 이미
+복원해 둔 경우) swap을 건너뛰면서 Stop도 호출하지 않고 바로 Start만
+호출하므로, step D의 auto-rollback이 띄운 프로세스와 경쟁합니다. 이는
+Tomcat 러너/롤백 코드 동작이며, 이 저장소의 "Tomcat zero-regression" 제약상
+의도적으로 건드리지 않았습니다. `.github/workflows/e2e-docker.yml`은 이
+경쟁 상태를 별도 스텝으로 분리해 — 앞단 시나리오(scan/refuse/apply/
+auto-rollback)는 계속 hard fail로 지키고, 이 step E의 `exit=3`(+해당 에러
+시그니처)만 `::warning`과 Job Summary로 표면화한 뒤 통과시킵니다. 다른
+exit 코드나 시그니처가 일치하지 않는 `exit=3`은 여전히 CI 실패로 처리됩니다.
+**v0.2.1에서는** Tomcat의 rollback stop도 nginx/apache 어댑터가 이미 쓰는
+것과 같은 PID 소멸 폴링(`internal/swapper`의 공유 `pidAlive`/
+`waitForPIDExit`)으로 통합해, idempotent 경로에서도 이전 프로세스가 실제로
+내려간 뒤에만 `Start`를 호출하도록 고칠 계획입니다.
 
 ---
 
