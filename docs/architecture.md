@@ -77,12 +77,13 @@ After swap and service restart, poll the configured HTTP healthcheck (loopback-o
 
 On timeout, on an unreachable/non-matching-status HTTP result past the timeout, or on any fatal log pattern match — and likewise if the restart command itself (`catalina.sh start` / `systemctl restart`) returns an error — the agent automatically rolls back to the snapshot's previous symlink target (same atomic rename mechanism as swap, reversed). Rollback re-resolves and restarts the previous version and runs the same healthcheck against it before declaring success, since restoring the old symlink is not itself proof that the old version is healthy:
 
-1. Swap the symlink back to the snapshot's `previous_target` (no-op if it already points there — see "Symlink swap" edge cases).
-2. Capture a **fresh** log offset (`health.CaptureOffset`) immediately before restarting the previous version — the offset recorded for the failed new version is not reused, so the rollback healthcheck never scans bytes written by the version being rolled back from.
-3. Restart the previous version and run the healthcheck.
-4. Only if that healthcheck passes does the agent update `state.json`, clear `in_progress`, and exit `2` (the original `apply` failed, but auto-rollback succeeded). `last_successful_task_id` and `active_snapshot_id` are left pointing at the previous successful task — the failed task never becomes the new "last successful" one.
+1. Stop, unconditionally — whatever is currently running (the failed new version, or, on the idempotent path described below, a prior rollback attempt's restart) must be down before the restart in step 4, or it races that restart for the same port. This runs even when step 2's swap turns out to be a no-op.
+2. Swap the symlink back to the snapshot's `previous_target` (no-op if it already points there — see "Symlink swap" edge cases). Skipping `stop` specifically on this no-op/idempotent case — symlink already at `previous_target`, e.g. right after a prior auto-rollback — was a v0.2.0 bug (`Address already in use`, exit `3`); fixed in v0.2.1 by always running step 1 first.
+3. Capture a **fresh** log offset (`health.CaptureOffset`) immediately before restarting the previous version — the offset recorded for the failed new version is not reused, so the rollback healthcheck never scans bytes written by the version being rolled back from.
+4. Restart the previous version and run the healthcheck.
+5. Only if that healthcheck passes does the agent update `state.json`, clear `in_progress`, and exit `2` (the original `apply` failed, but auto-rollback succeeded). `last_successful_task_id` and `active_snapshot_id` are left pointing at the previous successful task — the failed task never becomes the new "last successful" one.
 
-If any of steps 1–3 themselves fail, or the rollback healthcheck does not pass, `in_progress.phase` is set to `"rollback_failed"`, the marker is left set, and the command exits `3` — manual intervention required, same as a `stop`/`swap` failure above. No external confirmation is required or waited for before *attempting* rollback; only a failed rollback stops short of a clean exit.
+If any of steps 1–4 themselves fail, or the rollback healthcheck does not pass, `in_progress.phase` is set to `"rollback_failed"`, the marker is left set, and the command exits `3` — manual intervention required, same as a `stop`/`swap` failure above. No external confirmation is required or waited for before *attempting* rollback; only a failed rollback stops short of a clean exit.
 
 The `state.json` in-progress marker is cleared only once swap (success path) or rollback (success path) has fully completed — never left dangling mid-transition, and never cleared on a failed rollback.
 
