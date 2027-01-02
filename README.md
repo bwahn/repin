@@ -1,5 +1,3 @@
-cat <<'EOF' > README.md
-
 # repin
 
 A zero-SSH, pull-based runtime upgrader for Apache Tomcat, the JDK, Nginx, and
@@ -7,15 +5,15 @@ Apache HTTP Server (`httpd`): a single static Go binary (`CGO_ENABLED=0`,
 stdlib-only) that runs pre-stop preflight checks, performs atomic symlink
 upgrades, and automatically rolls back on healthcheck failure.
 
-## Status & Known v0.2.0 Limitations
+## Status & Known Limitations (v0.2.1)
 
-`repin` v0.2.0 is **experimental**. Validate it in staging before using it
+`repin` v0.2.1 is **experimental**. Validate it in staging before using it
 against production hosts.
 
 - `repin-agent` is a one-shot CLI (`scan`, `verify`, `apply`, `rollback`),
   invoked by a human or an external scheduler (cron, systemd timer). There is
-  no daemon or background polling loop in v0.2.0.
-- Out of scope / not in v0.2.0: `repin-server` / fleet control plane,
+  no daemon or background polling loop.
+- Out of scope / not in v0.2.x: `repin-server` / fleet control plane,
   read-only fleet dashboard, database, OS package patching (`apt`/`dnf`),
   `reload`/`graceful` binary upgrades, web SSH, arbitrary shell execution,
   and LLM SDKs inside the Go agent.
@@ -44,12 +42,14 @@ against production hosts.
   only for classification (`classifyManaged` / `resolveAllowRoots`). Every
   path is resolved with `filepath.EvalSymlinks` before allowlist containment
   is checked. Never relax allowlists via an environment variable alone.
-- **Known Tomcat demo/rollback issue:** in the Tomcat demo lab, explicit
-  `rollback` (Step E) can intermittently exit `3` (`Address already in use`)
-  because `internal/swapper.runRollback`'s idempotent path calls `Start`
-  without a preceding `Stop` when the symlink already points to the previous
-  target. Core Tomcat rollback code was left untouched in v0.2.0 to avoid
-  regressions; it is tracked for v0.2.1.
+- **Fixed in v0.2.1:** explicit `rollback` right after an auto-rollback used
+  to intermittently exit `3` (`Address already in use`) in the Tomcat demo
+  lab, because `internal/swapper.runRollback`'s idempotent path (symlink
+  already at the snapshot's previous target) called `Start` without a
+  preceding `Stop`. `runRollback` now always calls `Stop` before deciding
+  whether the symlink swap itself is a no-op, for every target; verified
+  against the Docker demo lab (`deploy/demo/walkthrough.sh`) across multiple
+  consecutive runs.
 
 ## Supported Targets & Layouts
 
@@ -253,4 +253,3 @@ flowchart TD
 - [Docker E2E Guide](docs/e2e-docker.md)
 - [Demo Lab](deploy/demo/README.md)
 - [LICENSE](LICENSE) (Apache-2.0)
-  EOF
