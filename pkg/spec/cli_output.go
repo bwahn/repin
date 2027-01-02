@@ -83,6 +83,13 @@ type CLIVerifyResult struct {
 	SHA256Verified     bool   `json:"sha256_verified"`
 	KeyFingerprint     string `json:"key_fingerprint"`
 	ArtifactSourceType string `json:"artifact_source_type"`
+	// ArtifactOrigin, PlatformRequired, and PlatformCompatible surface the
+	// manifest's optional artifact_origin/platform fields and the result
+	// of checking them against the current host. PlatformCompatible is
+	// nil when the manifest omits platform entirely (no check was made).
+	ArtifactOrigin     string        `json:"artifact_origin,omitempty"`
+	PlatformRequired   *PlatformSpec `json:"platform_required,omitempty"`
+	PlatformCompatible *bool         `json:"platform_compatible,omitempty"`
 }
 
 // CLIPreflightResult describes the apply pipeline's optional preflight gate

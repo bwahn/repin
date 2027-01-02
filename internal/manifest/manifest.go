@@ -13,7 +13,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"net/url"
 	"path/filepath"
@@ -22,6 +21,7 @@ import (
 	"time"
 
 	"github.com/bwahn/repin/internal/adapter"
+	"github.com/bwahn/repin/internal/strictjson"
 	"github.com/bwahn/repin/pkg/spec"
 )
 
@@ -122,17 +122,8 @@ var canonicalTopLevelKeys = map[string]bool{
 	"fatal_log_patterns": true,
 	"expires_at":         true,
 	"signature":          true,
-}
-
-// jsonFrame tracks one level of JSON object/array nesting while walking
-// tokens, to detect duplicate keys (which encoding/json silently resolves
-// by last-value-wins) and, for the root object only, non-exact-case or
-// unexpected top-level keys.
-type jsonFrame struct {
-	isObject bool
-	needKey  bool
-	seen     map[string]bool
-	root     bool
+	"artifact_origin":    true,
+	"platform":           true,
 }
 
 // maxJSONDepth bounds the nesting depth checkJSONStructure will walk, per
@@ -144,71 +135,12 @@ const maxJSONDepth = 64
 
 // checkJSONStructure walks raw as a token stream (without building any Go
 // value) to reject duplicate keys at any nesting depth and non-exact-case
-// or unknown keys at the root. It also surfaces malformed JSON early with a
-// clear error, and rejects documents nested deeper than maxJSONDepth.
+// or unknown keys at the root, via the shared internal/strictjson walker.
+// It also surfaces malformed JSON early with a clear error, and rejects
+// documents nested deeper than maxJSONDepth.
 func checkJSONStructure(raw []byte) error {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	var stack []*jsonFrame
-
-	consumeValue := func() {
-		if len(stack) > 0 {
-			top := stack[len(stack)-1]
-			if top.isObject {
-				top.needKey = true
-			}
-		}
-	}
-
-	for {
-		tok, err := dec.Token()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return fmt.Errorf("manifest: malformed JSON: %w", err)
-		}
-
-		if delim, ok := tok.(json.Delim); ok {
-			switch delim {
-			case '{':
-				if len(stack) >= maxJSONDepth {
-					return fmt.Errorf("manifest: JSON nesting depth exceeds max %d", maxJSONDepth)
-				}
-				stack = append(stack, &jsonFrame{isObject: true, needKey: true, seen: map[string]bool{}, root: len(stack) == 0})
-			case '[':
-				if len(stack) >= maxJSONDepth {
-					return fmt.Errorf("manifest: JSON nesting depth exceeds max %d", maxJSONDepth)
-				}
-				stack = append(stack, &jsonFrame{isObject: false})
-			case '}', ']':
-				if len(stack) == 0 {
-					return errors.New("manifest: malformed JSON: unbalanced closing delimiter")
-				}
-				closed := stack[len(stack)-1]
-				stack = stack[:len(stack)-1]
-				if closed.isObject && closed.root {
-					for k := range closed.seen {
-						if !canonicalTopLevelKeys[k] {
-							return fmt.Errorf("manifest: unexpected or non-exact-case top-level field %q", k)
-						}
-					}
-				}
-				consumeValue()
-			}
-			continue
-		}
-
-		if len(stack) > 0 && stack[len(stack)-1].isObject && stack[len(stack)-1].needKey {
-			top := stack[len(stack)-1]
-			key, _ := tok.(string)
-			if top.seen[key] {
-				return fmt.Errorf("manifest: duplicate JSON key %q", key)
-			}
-			top.seen[key] = true
-			top.needKey = false
-		} else {
-			consumeValue()
-		}
+	if err := strictjson.CheckStructure(raw, maxJSONDepth, func(k string) bool { return canonicalTopLevelKeys[k] }); err != nil {
+		return fmt.Errorf("manifest: %w", errors.New(strings.TrimPrefix(err.Error(), "strictjson: ")))
 	}
 	return nil
 }
@@ -253,11 +185,8 @@ func Verify(raw []byte, pub ed25519.PublicKey, opts Options) (*spec.Manifest, er
 	if err := dec.Decode(&m); err != nil {
 		return nil, fmt.Errorf("manifest: decode: %w", err)
 	}
-	if err := dec.Decode(new(struct{})); err != io.EOF {
-		if err == nil {
-			return nil, errors.New("manifest: trailing data after JSON object")
-		}
-		return nil, fmt.Errorf("manifest: trailing data: %w", err)
+	if err := strictjson.CheckTrailing(dec); err != nil {
+		return nil, fmt.Errorf("manifest: %w", errors.New(strings.TrimPrefix(err.Error(), "strictjson: ")))
 	}
 
 	if len(pub) != ed25519.PublicKeySize {
@@ -388,7 +317,66 @@ func validatePayload(p *spec.ManifestPayload, o Options) error {
 	if err := validateFatalLogPatterns(p.FatalLogPatterns, o); err != nil {
 		return err
 	}
-	return validateExpiresAt(p.ExpiresAt, o.Now())
+	if err := validateExpiresAt(p.ExpiresAt, o.Now()); err != nil {
+		return err
+	}
+	if err := validateArtifactOrigin(p.ArtifactOrigin); err != nil {
+		return err
+	}
+	return validatePlatform(p.Platform)
+}
+
+// validateArtifactOrigin rejects any non-empty artifact_origin other than
+// "binary" or "source_build". An omitted (empty) value always passes,
+// keeping every existing manifest valid unchanged.
+func validateArtifactOrigin(origin string) error {
+	if origin == "" {
+		return nil
+	}
+	switch origin {
+	case "binary", "source_build":
+		return nil
+	default:
+		return fmt.Errorf("manifest: artifact_origin %q must be \"binary\" or \"source_build\"", origin)
+	}
+}
+
+var (
+	platformFieldRe    = regexp.MustCompile(`^[a-z0-9._-]{1,32}$`)
+	distroMajorFieldRe = regexp.MustCompile(`^\d+$`)
+	libcMinRe          = regexp.MustCompile(`^\d+(\.\d+){1,2}$`)
+)
+
+// validatePlatform rejects an invalid optional platform spec. A nil spec
+// always passes, keeping every existing manifest valid unchanged.
+func validatePlatform(p *spec.PlatformSpec) error {
+	if p == nil {
+		return nil
+	}
+	if p.OS != "" && !platformFieldRe.MatchString(p.OS) {
+		return fmt.Errorf("manifest: platform.os %q is invalid", p.OS)
+	}
+	if p.Arch != "" && !platformFieldRe.MatchString(p.Arch) {
+		return fmt.Errorf("manifest: platform.arch %q is invalid", p.Arch)
+	}
+	if p.Distro != "" && !platformFieldRe.MatchString(p.Distro) {
+		return fmt.Errorf("manifest: platform.distro %q is invalid", p.Distro)
+	}
+	if p.DistroMajor != "" && !distroMajorFieldRe.MatchString(p.DistroMajor) {
+		return fmt.Errorf("manifest: platform.distro_major %q is invalid", p.DistroMajor)
+	}
+	if p.Libc != "" && p.Libc != "glibc" && p.Libc != "musl" {
+		return fmt.Errorf("manifest: platform.libc %q must be \"glibc\" or \"musl\"", p.Libc)
+	}
+	if p.LibcMin != "" {
+		if !libcMinRe.MatchString(p.LibcMin) {
+			return fmt.Errorf("manifest: platform.libc_min %q is invalid", p.LibcMin)
+		}
+		if p.Libc == "" {
+			return errors.New("manifest: platform.libc_min requires platform.libc to be set")
+		}
+	}
+	return nil
 }
 
 var (

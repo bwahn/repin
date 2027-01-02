@@ -220,6 +220,89 @@ func TestApplyNoopWhenAlreadyAtVersion(t *testing.T) {
 	}
 }
 
+func TestJSONVerifyRefusesIncompatiblePlatform(t *testing.T) {
+	dir := t.TempDir()
+	payload := basePayload(dir)
+	payload.Platform = &spec.PlatformSpec{OS: "plan9"} // never matches the real host OS
+	manifestJSON, pubB64 := signedManifest(t, payload)
+	mPath := filepath.Join(dir, "manifest.json")
+	pPath := filepath.Join(dir, "key.pub")
+	writeFile(t, mPath, manifestJSON)
+	writeFile(t, pPath, pubB64)
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"verify", "--manifest", mPath, "--pubkey", pPath, "--allow-path", dir, "--json"}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("incompatible platform verify exit code = %d, want 1; stderr=%s", code, stderr.String())
+	}
+	var env spec.CLIResult
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		t.Fatalf("output is not valid JSON: %v\n%s", err, stdout.String())
+	}
+	if env.Status != spec.CLIStatusRefused {
+		t.Fatalf("status = %q, want %q", env.Status, spec.CLIStatusRefused)
+	}
+	if env.Error == nil || env.Error.Stage != spec.StageVerify {
+		t.Fatalf("error.stage = %+v, want %q", env.Error, spec.StageVerify)
+	}
+}
+
+func TestJSONApplyRefusesIncompatiblePlatformBeforeStaging(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := basePayload(dir)
+	payload.Platform = &spec.PlatformSpec{OS: "plan9"}
+
+	// classifyManaged requires symlink_path to already be a symlink
+	// resolving inside the allowlist (MANAGED); point it at an unrelated
+	// pre-existing version directory so classification passes and the
+	// platform check is the thing that refuses this apply.
+	existingVersionDir := filepath.Join(dir, "java", "versions", "20.0.0")
+	if err := os.MkdirAll(existingVersionDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(payload.SymlinkPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(existingVersionDir, payload.SymlinkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	manifestJSON, pubB64 := signedManifest(t, payload)
+	mPath := filepath.Join(dir, "manifest.json")
+	pPath := filepath.Join(dir, "key.pub")
+	writeFile(t, mPath, manifestJSON)
+	writeFile(t, pPath, pubB64)
+
+	stateDir := filepath.Join(dir, "state")
+	var stdout, stderr bytes.Buffer
+	code := runApply(context.Background(), []string{
+		"--manifest", mPath,
+		"--pubkey", pPath,
+		"--state-dir", stateDir,
+		"--allow-path", dir,
+		"--json",
+	}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("incompatible platform apply exit code = %d, want 1; stderr=%s", code, stderr.String())
+	}
+	var env spec.CLIResult
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		t.Fatalf("output is not valid JSON: %v\n%s", err, stdout.String())
+	}
+	if env.Status != spec.CLIStatusRefused || env.Error == nil || env.Error.Stage != spec.StageVerify {
+		t.Fatalf("env = %+v, want refused/verify", env)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "java", "versions", payload.Artifact.Version)); err == nil {
+		t.Fatalf("artifact was staged despite platform incompatibility")
+	}
+	if target, err := os.Readlink(payload.SymlinkPath); err != nil || target != existingVersionDir {
+		t.Fatalf("symlink_path target changed despite platform incompatibility: target=%q err=%v", target, err)
+	}
+}
+
 func TestRollbackUnknownSnapshotFails(t *testing.T) {
 	dir := t.TempDir()
 	var stdout, stderr bytes.Buffer
