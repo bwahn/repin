@@ -312,6 +312,47 @@ func classifyManaged(p spec.ManifestPayload, allowPaths []string) (spec.LayoutSt
 // deadline" without extra branching.
 const nginxPreflightTimeout = 15 * time.Second
 
+// preflightCmdWaitDelay bounds how long Cmd.Wait may block after the
+// preflight process itself has exited or been killed, waiting for its
+// Stderr pipe to see EOF. Without it, a preflight binary that is really a
+// shell script (as in tests, and on some distros' minimal images) can fork
+// a grandchild (e.g. `sleep`) that inherits the write end of that pipe: if
+// only the direct child is killed on ctx cancellation, the grandchild keeps
+// that pipe open and Cmd.Wait hangs until the grandchild itself exits,
+// regardless of ctx's deadline. Paired with runPreflightCmd's process-group
+// kill below (which should make this the rare fallback, not the common
+// path): see https://pkg.go.dev/os/exec#Cmd.WaitDelay.
+const preflightCmdWaitDelay = 500 * time.Millisecond
+
+// runPreflightCmd runs bin/argv, strictly bounded by ctx's deadline: the
+// child is placed in its own process group (Setpgid) so that on
+// cancellation, SIGKILL is sent to the whole group (-pid), not just the
+// direct child, reaching any grandchild process it may have forked; this
+// is what actually stops a shell-script preflight binary's own children
+// from outliving ctx. preflightCmdWaitDelay is a bounded fallback in case
+// that signal doesn't land (e.g. the child already exited, or a
+// grandchild escaped the group) so Cmd.Wait can never hang past ctx's
+// deadline plus this delay. Returns captured, trimmed stderr alongside
+// cmd.Run's error.
+func runPreflightCmd(ctx context.Context, bin string, argv []string) (string, error) {
+	cmd := exec.CommandContext(ctx, bin, argv...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
+			return err
+		}
+		return nil
+	}
+	cmd.WaitDelay = preflightCmdWaitDelay
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	return strings.TrimRight(stderr.String(), "\n"), err
+}
+
 // nginxPreflight is wired as swapper.Dependencies.Preflight. For any
 // non-nginx target it is a no-op (nil error), leaving tomcat/jdk apply
 // behavior unchanged. For target=nginx it runs the fixed `nginx -t -p
@@ -335,11 +376,9 @@ func nginxPreflight(ctx context.Context, req swapper.ApplyRequest) error {
 	pctx, cancel := context.WithTimeout(ctx, nginxPreflightTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(pctx, bin, argv...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("nginx -t failed: %v: %s", err, masker.MaskText(strings.TrimRight(stderr.String(), "\n")))
+	stderr, err := runPreflightCmd(pctx, bin, argv)
+	if err != nil {
+		return fmt.Errorf("nginx -t failed: %v: %s", err, masker.MaskText(stderr))
 	}
 	return nil
 }
@@ -374,11 +413,9 @@ func apachePreflight(ctx context.Context, req swapper.ApplyRequest) error {
 	pctx, cancel := context.WithTimeout(ctx, apachePreflightTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(pctx, bin, argv...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("httpd -t failed: %v: %s", err, masker.MaskText(strings.TrimRight(stderr.String(), "\n")))
+	stderr, err := runPreflightCmd(pctx, bin, argv)
+	if err != nil {
+		return fmt.Errorf("httpd -t failed: %v: %s", err, masker.MaskText(stderr))
 	}
 	return nil
 }
