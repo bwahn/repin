@@ -1,6 +1,7 @@
 package reporter
 
 import (
+	"net/http"
 	"os"
 	"testing"
 )
@@ -52,9 +53,9 @@ func TestConfigValidate_Token(t *testing.T) {
 	t.Run("both set rejected", func(t *testing.T) {
 		t.Setenv("REPIN_TEST_TOKEN", "secret-value")
 		cfg := Config{
-			BaseURL:  "https://example.com",
-			AuthMode: AuthToken,
-			TokenEnv: "REPIN_TEST_TOKEN",
+			BaseURL:   "https://example.com",
+			AuthMode:  AuthToken,
+			TokenEnv:  "REPIN_TEST_TOKEN",
 			TokenFile: writeFile(t, "token", []byte("secret-value\n")),
 		}
 		if _, err := cfg.Validate(); err == nil {
@@ -137,6 +138,41 @@ func TestConfigValidate_Token(t *testing.T) {
 		// nothing sensitive to leak here (env var was empty), but the
 		// error message must never echo a resolved token value.
 	})
+}
+
+func TestNewClient_MaxIdleConnsPerHost(t *testing.T) {
+	tests := []struct {
+		name                string
+		maxIdleConnsPerHost int
+		wantPerHost         int
+		wantTotal           int
+	}{
+		{"zero value leaves transport default unchanged", 0, 0, 0},
+		{"nonzero value applied to both fields", 500, 500, 500},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, err := NewClient(Config{
+				BaseURL:             "https://example.com",
+				AuthMode:            AuthDisabled,
+				MaxIdleConnsPerHost: tt.maxIdleConnsPerHost,
+			})
+			if err != nil {
+				t.Fatalf("NewClient() error = %v", err)
+			}
+			transport, ok := c.httpClient.Transport.(*http.Transport)
+			if !ok {
+				t.Fatalf("Transport is not *http.Transport")
+			}
+			if transport.MaxIdleConnsPerHost != tt.wantPerHost {
+				t.Fatalf("MaxIdleConnsPerHost = %d, want %d", transport.MaxIdleConnsPerHost, tt.wantPerHost)
+			}
+			if transport.MaxIdleConns != tt.wantTotal {
+				t.Fatalf("MaxIdleConns = %d, want %d", transport.MaxIdleConns, tt.wantTotal)
+			}
+		})
+	}
 }
 
 func TestConfigValidate_MTLS(t *testing.T) {

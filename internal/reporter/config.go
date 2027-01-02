@@ -96,6 +96,16 @@ type Config struct {
 	// non-loopback host. Without it, only loopback http:// is accepted.
 	// Never honored for AuthMode == AuthMTLS, which always requires https.
 	AllowInsecureHTTP bool
+
+	// MaxIdleConnsPerHost bounds the underlying http.Transport's idle
+	// connection pool per host (and, mirrored, its total idle connection
+	// pool). Zero leaves Go's transport default (2 per host) in place,
+	// matching every existing caller's behavior unchanged. A caller driving
+	// many concurrent goroutines against one BaseURL host through a single
+	// shared Client (e.g. cmd/repin-sim simulating thousands of hosts)
+	// should set this to roughly its worker/goroutine count to avoid
+	// constantly reopening connections.
+	MaxIdleConnsPerHost int
 }
 
 // resolved holds the validated, ready-to-use derivation of a Config.
