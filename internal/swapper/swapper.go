@@ -362,22 +362,26 @@ func runRollback(ctx context.Context, deps Dependencies, params targetParams, me
 	}
 	currentClean := strings.TrimRight(current, string(filepath.Separator))
 	prevClean := strings.TrimRight(meta.PreviousTargetPath, string(filepath.Separator))
+
+	// Stop unconditionally, before deciding whether the symlink itself
+	// needs swapping: whatever process is currently running (the failed
+	// apply's new version, or — on the idempotent path, where the
+	// symlink already points at previous_target — a prior rollback
+	// attempt's restart) must be down before Start runs again, or Start
+	// races it for the same port ("Address already in use", exit 3).
+	// This is the same stop -> swap -> start contract Apply's main flow
+	// already uses; skipping Stop here specifically on the idempotent
+	// path (symlink already correct, so the old code took the "nothing
+	// to do" shortcut straight to Start) was the v0.2.1 bug. For nginx
+	// and apache, directNginxStop/directApacheStop already tolerate an
+	// already-exited process or a missing pidfile (returning nil), so
+	// this only actually fails (escalating to rollback_failed, exit 3)
+	// when a live master/process refuses to stop.
+	if err := deps.Runner.Stop(ctx, runnerEnvFor(params)); err != nil {
+		return fail(fmt.Sprintf("pre-rollback stop failed: %v", err))
+	}
+
 	if currentClean != prevClean {
-		if params.Target == spec.TargetNginx || params.Target == spec.TargetApache {
-			// Unlike a crashed JVM (tomcat/jdk), the new nginx/httpd
-			// master may still be alive and bound to the listening
-			// socket even though the HTTP healthcheck failed (e.g. a 404
-			// on /health): stop it before swapping back, or the old
-			// binary's subsequent start races it for the same port. For
-			// both nginx and apache, directNginxStop/directApacheStop
-			// already tolerate an already-exited process or a missing
-			// pidfile (returning nil), so this only actually fails
-			// (escalating to rollback_failed, exit 3) when a live
-			// nginx/httpd master refuses to stop.
-			if err := deps.Runner.Stop(ctx, runnerEnvFor(params)); err != nil {
-				return fail(fmt.Sprintf("pre-rollback stop failed: %v", err))
-			}
-		}
 		if err := atomicSymlinkSwap(params.SymlinkPath, prevClean); err != nil {
 			return fail(fmt.Sprintf("rollback swap failed: %v", err))
 		}

@@ -552,6 +552,143 @@ func TestRollbackIdempotent(t *testing.T) {
 	}
 }
 
+// catalinaRollbackRequest mirrors the real Tomcat demo lab (runner_mode
+// "catalina", not "systemd"): unlike systemd mode, where BuildArgv's stop
+// action is a deliberate no-op (systemctl restart handles both halves),
+// catalina mode's Stop is a real `catalina.sh stop` invocation, so it is the
+// only RunnerMode where skipping Stop on the idempotent rollback path could
+// actually race a still-running process for the port.
+func catalinaRollbackRequest(env testEnv) RollbackRequest {
+	return RollbackRequest{
+		TaskID:        "task-1",
+		Target:        spec.TargetTomcat,
+		SymlinkPath:   env.symlinkPath,
+		CatalinaBase:  env.appRoot,
+		JavaHome:      env.appRoot,
+		ServiceName:   "tomcat",
+		RunnerMode:    spec.RunnerModeCatalina,
+		HealthTimeout: time.Second,
+		LogPath:       filepath.Join(env.appRoot, "catalina.out"),
+	}
+}
+
+// TestRollbackIdempotentStopsRunningProcessBeforeStart reproduces the
+// v0.2.1 Tomcat demo bug: symlink already at previous_target (idempotent,
+// as left by a prior auto-rollback) and the runtime still running. Before
+// the fix, runRollback skipped Stop entirely on this path and called Start
+// directly, racing the still-running process for the port. The fix must
+// call Stop before Start even though the symlink swap itself is a no-op.
+func TestRollbackIdempotentStopsRunningProcessBeforeStart(t *testing.T) {
+	env := newTestEnv(t)
+	// Symlink already at v1 == previous_target: swap is a no-op, but the
+	// runtime (per this scenario) is still running.
+	writeSnapshot(t, env, "snap-1", spec.SnapshotMetadata{TaskID: "task-1", PreviousTargetPath: env.v1, ManifestSnapshotPath: "manifest.json"})
+
+	runner := &fakeRunner{}
+	hc := &fakeHealth{results: []health.Result{{Status: health.StatusHealthy}}}
+	deps := env.deps(runner, hc)
+
+	res := Rollback(context.Background(), "snap-1", catalinaRollbackRequest(env), deps)
+	if res.ExitCode != spec.ExitSuccess {
+		t.Fatalf("exit code = %d, want 0: %+v", res.ExitCode, res)
+	}
+	if len(runner.stopCalls) != 1 {
+		t.Fatalf("stop calls = %d, want 1 (idempotent path must still stop before start)", len(runner.stopCalls))
+	}
+	if len(runner.startCalls) != 1 {
+		t.Fatalf("start calls = %d, want 1", len(runner.startCalls))
+	}
+	target, err := os.Readlink(env.symlinkPath)
+	if err != nil || target != env.v1 {
+		t.Fatalf("symlink changed on idempotent rollback: target=%q err=%v", target, err)
+	}
+	st := readStateFile(t, env.stateDir)
+	if st.InProgress != nil {
+		t.Fatalf("in_progress left set: %+v", st.InProgress)
+	}
+}
+
+// TestRollbackIdempotentAlreadyStoppedCompletesCleanly covers the
+// complementary idempotent case: the runtime is already stopped (Stop
+// against an already-stopped instance still succeeds, matching
+// directNginxStop/directApacheStop's own tolerance for that state). The
+// fix must not treat "nothing to stop" as a failure.
+func TestRollbackIdempotentAlreadyStoppedCompletesCleanly(t *testing.T) {
+	env := newTestEnv(t)
+	writeSnapshot(t, env, "snap-1", spec.SnapshotMetadata{TaskID: "task-1", PreviousTargetPath: env.v1, ManifestSnapshotPath: "manifest.json"})
+
+	runner := &fakeRunner{} // stopErr nil: already-stopped instance, tolerated.
+	hc := &fakeHealth{results: []health.Result{{Status: health.StatusHealthy}}}
+	deps := env.deps(runner, hc)
+
+	res := Rollback(context.Background(), "snap-1", catalinaRollbackRequest(env), deps)
+	if res.ExitCode != spec.ExitSuccess {
+		t.Fatalf("exit code = %d, want 0: %+v", res.ExitCode, res)
+	}
+	if len(runner.stopCalls) != 1 || len(runner.startCalls) != 1 {
+		t.Fatalf("stop/start calls = %d/%d, want 1/1", len(runner.stopCalls), len(runner.startCalls))
+	}
+	st := readStateFile(t, env.stateDir)
+	if st.InProgress != nil {
+		t.Fatalf("in_progress left set: %+v", st.InProgress)
+	}
+}
+
+// TestRollbackIdempotentStopFailurePreservesInProgress covers (c): when the
+// pre-rollback Stop genuinely fails (a live process refuses to stop), the
+// in_progress marker must be preserved as rolling_back/rollback_failed and
+// Start must never be called, per existing auto-rollback fail() semantics.
+func TestRollbackIdempotentStopFailurePreservesInProgress(t *testing.T) {
+	env := newTestEnv(t)
+	writeSnapshot(t, env, "snap-1", spec.SnapshotMetadata{TaskID: "task-1", PreviousTargetPath: env.v1, ManifestSnapshotPath: "manifest.json"})
+
+	runner := &fakeRunner{stopErr: errors.New("stop boom")}
+	deps := env.deps(runner, &fakeHealth{})
+
+	res := Rollback(context.Background(), "snap-1", catalinaRollbackRequest(env), deps)
+	if res.ExitCode != spec.ExitCriticalFailure {
+		t.Fatalf("exit code = %d, want 3: %+v", res.ExitCode, res)
+	}
+	if len(runner.startCalls) != 0 {
+		t.Fatal("start called despite stop failure")
+	}
+	target, err := os.Readlink(env.symlinkPath)
+	if err != nil || target != env.v1 {
+		t.Fatalf("symlink should remain unchanged on stop failure: target=%q err=%v", target, err)
+	}
+	st := readStateFile(t, env.stateDir)
+	if st.InProgress == nil || st.InProgress.Phase != phaseRollbackFailed {
+		t.Fatalf("in_progress = %+v, want phase %q (preserved, not cleared)", st.InProgress, phaseRollbackFailed)
+	}
+}
+
+// TestRollbackNormalCatalinaStopSwapStartUnchanged guards the standard
+// (non-idempotent) catalina-mode rollback path: stop -> swap -> start ->
+// health, unchanged by the idempotent-path fix above.
+func TestRollbackNormalCatalinaStopSwapStartUnchanged(t *testing.T) {
+	env := newTestEnv(t)
+	if err := atomicSymlinkSwap(env.symlinkPath, env.v2); err != nil {
+		t.Fatal(err)
+	}
+	writeSnapshot(t, env, "snap-1", spec.SnapshotMetadata{TaskID: "task-1", PreviousTargetPath: env.v1, ManifestSnapshotPath: "manifest.json"})
+
+	runner := &fakeRunner{}
+	hc := &fakeHealth{results: []health.Result{{Status: health.StatusHealthy}}}
+	deps := env.deps(runner, hc)
+
+	res := Rollback(context.Background(), "snap-1", catalinaRollbackRequest(env), deps)
+	if res.ExitCode != spec.ExitSuccess {
+		t.Fatalf("exit code = %d, want 0: %+v", res.ExitCode, res)
+	}
+	if len(runner.stopCalls) != 1 || len(runner.startCalls) != 1 {
+		t.Fatalf("stop/start calls = %d/%d, want 1/1", len(runner.stopCalls), len(runner.startCalls))
+	}
+	target, err := os.Readlink(env.symlinkPath)
+	if err != nil || target != env.v1 {
+		t.Fatalf("symlink = %q, err=%v, want %q", target, err, env.v1)
+	}
+}
+
 func TestBuildArgvCatalinaAndSystemd(t *testing.T) {
 	catalinaEnv := RunnerEnv{Mode: spec.RunnerModeCatalina, ServiceName: "tomcat", CatalinaHome: "/opt/tomcat/current", CatalinaBase: "/opt/tomcat/base", JavaHome: "/opt/java/current"}
 	bin, argv, environ, err := BuildArgv(catalinaEnv, "start")

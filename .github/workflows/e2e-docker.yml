@@ -21,45 +21,8 @@ jobs:
           go-version-file: go.mod
           cache: false
 
-      - name: Tomcat E2E (scan / refuse / apply / auto-rollback)
-        run: bash deploy/demo/walkthrough.sh --through-auto-rollback
-
-      - name: Tomcat E2E (explicit rollback — known port-release race)
-        id: tomcat_rollback
-        continue-on-error: true
-        run: |
-          set +e
-          SNAP="$(docker exec repin-demo-tomcat-managed sed -n 's/.*"active_snapshot_id":"\([^"]*\)".*/\1/p' /var/lib/repin/state.json)"
-          if [ -z "$SNAP" ]; then
-            echo "unexpected_failure=true" >> "$GITHUB_OUTPUT"
-            echo "::error title=Tomcat explicit-rollback::active_snapshot_id is empty"
-            exit 1
-          fi
-          OUT="$(docker exec repin-demo-tomcat-managed /usr/local/bin/repin-agent \
-            rollback -snapshot-id "$SNAP" -java-home /opt/java/current \
-            --allow-path /opt/tomcat --allow-path /opt/java --allow-path /var/lib/tomcat 2>&1)"
-          RC=$?
-          set -e
-          printf '%s\n' "$OUT"
-          if [ "$RC" -eq 0 ]; then
-            exit 0
-          fi
-          if [ "$RC" -eq 3 ] && printf '%s\n' "$OUT" | grep -qiE 'Address already in use|BindException|stop_failed|already bound'; then
-            echo "::warning title=Tomcat explicit-rollback race::exit=3 due to documented pre-existing Tomcat port-release race (see docs/e2e-docker.md)."
-            {
-              echo "### Tomcat explicit-rollback known race"
-              echo "- Exit code: \`3\` (output matched port-release / stop_failed race signature)"
-              echo "- Action: tracked as a known limitation; core Tomcat rollback/runner code is intentionally untouched (zero-regression constraint)."
-            } >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-          echo "unexpected_failure=true" >> "$GITHUB_OUTPUT"
-          echo "::error title=Tomcat explicit-rollback unexpected failure::exit=${RC}"
-          exit "$RC"
-
-      - name: Fail if Tomcat explicit-rollback hit an unexpected error
-        if: steps.tomcat_rollback.outputs.unexpected_failure == 'true'
-        run: exit 1
+      - name: Tomcat E2E (scan / refuse / apply / auto-rollback / explicit rollback)
+        run: bash deploy/demo/walkthrough.sh
 
       - name: Tomcat demo lab logs
         if: always()

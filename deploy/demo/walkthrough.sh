@@ -9,11 +9,11 @@
 set -u
 
 # --through-auto-rollback stops after step D (auto-rollback, exit=2) and
-# skips step E (explicit rollback). It leaves the demo lab containers
-# running (no teardown) so a separate CI step can drive step E on its own,
-# per docs/e2e-docker.md's note on step E's known port-release race —
-# letting CI classify that race's exit=3 distinctly from a genuine
-# regression in steps A-D, without touching Tomcat's runner/rollback code.
+# skips step E (explicit rollback), leaving the demo lab containers running
+# (no teardown). Kept for manual debugging of steps A-D in isolation; CI no
+# longer needs it now that runRollback always stops before restarting on
+# the idempotent path (see internal/swapper.runRollback), which removed
+# step E's former "Address already in use" race (docs/e2e-docker.md).
 THROUGH_AUTO_ROLLBACK=0
 for arg in "$@"; do
   case "${arg}" in
@@ -96,17 +96,11 @@ wait_healthy() {
 # own stop/start: it polls (via /proc/net/tcp{,6}, since minimal images lack
 # ss/netstat) for both the HTTP port (8080 = 0x1F90) and the shutdown port
 # (8005 = 0x1F45) to be LISTEN (state 0A) and for /health to respond, then
-# adds a short settle delay. NOTE: this alone does not eliminate step E's
-# documented "Address already in use" race — confirmed by repeated local
-# runs still hitting exit=3 after this wait. The actual race is inside
-# Rollback's own idempotent path (internal/swapper.runRollback): when the
-# symlink is already at the snapshot's previous target, Start is called
-# without a preceding Stop, so it can race the still-running process from
-# step D's auto-rollback restart. That is Tomcat runner/rollback behavior,
-# which this PR's zero-regression constraint leaves untouched; CI instead
-# classifies step E's exit=3 as a known, non-blocking race (see
-# .github/workflows/e2e-docker.yml and docs/e2e-docker.md). This wait is
-# kept as a harmless best-effort reduction, not a fix.
+# adds a short settle delay. This is a best-effort reduction of step E's
+# startup noise, not what makes step E safe: runRollback's own Stop call
+# (always run before Start, even on the idempotent path where the symlink
+# swap itself is a no-op) is what actually prevents the old "Address
+# already in use" race.
 wait_tomcat_settled() {
   local c="${1:-${M}}" i
   for i in $(seq 1 30); do
@@ -314,19 +308,18 @@ if [ "${THROUGH_AUTO_ROLLBACK}" -eq 1 ]; then
 fi
 
 step "E" "explicit rollback -> ${HEALTHY_VERSION} 이전 스냅샷 복원" \
-  "기록된 스냅샷 ID로 수동 복원. 알려진 이슈: internal/swapper.runRollback의 idempotent 경로(심볼릭 링크가 이미 snapshot의 previous_target과 같은 경우)는 선행 Stop 없이 Start만 호출하므로, step D의 auto-rollback이 띄운 프로세스와 경합해 'Address already in use'로 재현성 있게 exit=3이 납니다 (v0.2.1에서 수정 예정, 이 스크립트에서는 수정하지 않았습니다)."
+  "기록된 스냅샷 ID로 수동 복원. runRollback은 idempotent 경로(심볼릭 링크가 이미 snapshot의 previous_target과 같은 경우)에서도 Start 전에 항상 Stop을 먼저 호출하므로, step D의 auto-rollback이 띄운 프로세스와 경합하지 않습니다."
 if [ -n "${SNAP:-}" ]; then
   docker exec "${M}" repin-agent rollback -snapshot-id "${SNAP}" -java-home "${JDK}" "${ALLOW[@]}"
-  echo "  exit=$? | current=$(docker exec "${M}" readlink -f /opt/tomcat/current)"
-  curl -fsS http://127.0.0.1:8081/health || echo "  (health 응답 없음)"
+  check_rc "E explicit rollback" "$?" 0
+  echo "  current=$(docker exec "${M}" readlink -f /opt/tomcat/current)"
+  curl -fsS http://127.0.0.1:8081/health || { echo "ERROR: [E] /health failed" >&2; FAILURES=$((FAILURES + 1)); }
 else
   echo "  건너뜀: state.json에서 active_snapshot_id를 찾지 못함"
+  FAILURES=$((FAILURES + 1))
 fi
 
 echo
 echo "정리: docker compose -f deploy/demo/docker-compose.yml down -v && rm -rf deploy/demo/work"
 
-# Step E's own exit code is the documented known port-release race (see
-# docs/e2e-docker.md), not checked here — only steps A-D's FAILURES gate
-# this script's own exit code.
 [ "${FAILURES}" -eq 0 ] || exit 1
