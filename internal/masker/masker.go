@@ -6,6 +6,7 @@ package masker
 import (
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // Redacted is the fixed replacement token for any masked value.
@@ -318,6 +319,7 @@ func MaskLine(line string) string {
 	line = maskEmbeddedCredentials(line)
 	line = maskValueDirective(line)
 	line = maskAuthHeaderDirective(line)
+	line = MaskURLs(line)
 	line = maskInlineKV(line)
 	return line
 }
@@ -333,4 +335,80 @@ func MaskText(text string) string {
 		lines[i] = MaskLine(line)
 	}
 	return strings.Join(lines, "\n")
+}
+
+// sensitiveQueryParams are matched case-insensitively against a URL query
+// parameter name; any match has its value redacted in full.
+var sensitiveQueryParams = map[string]bool{
+	"token":                true,
+	"sig":                  true,
+	"signature":            true,
+	"key":                  true,
+	"apikey":               true,
+	"api_key":              true,
+	"access_token":         true,
+	"x-amz-signature":      true,
+	"x-amz-credential":     true,
+	"x-amz-security-token": true,
+}
+
+// bareURLRe matches an absolute http(s) URL embedded in free text, used by
+// MaskURLs to find candidates for maskOneURL without requiring the whole
+// input to itself be a URL.
+var bareURLRe = regexp.MustCompile(`https?://[^\s"'<>]+`)
+
+// urlUserinfoRe matches a URL's scheme and userinfo, e.g. "https://user:pass@".
+var urlUserinfoRe = regexp.MustCompile(`^(https?://)[^/@\s]*@`)
+
+// urlQueryParamRe matches a single `name=value` query parameter (the
+// leading '?' or '&' separator, the name, and the value up to the next '&'
+// or the end of string), so each can be checked against
+// sensitiveQueryParams and, if sensitive, have only its value redacted —
+// in place, preserving every other parameter's position and encoding
+// untouched.
+var urlQueryParamRe = regexp.MustCompile(`([?&])([^=&]+)=([^&]*)`)
+
+// MaskURLs redacts userinfo (scheme://[REDACTED]@host) and sensitive query
+// parameters (case-insensitive name match against sensitiveQueryParams,
+// e.g. "token", "sig", "x-amz-signature") in every absolute http(s) URL
+// found in text, via direct in-place string substitution (never
+// round-tripped through net/url, which would percent-encode "[REDACTED]"'s
+// brackets). Public certificate directives (ssl_certificate,
+// SSLCertificateFile) are plain paths, never URLs, so they are never
+// touched by this function.
+func MaskURLs(text string) string {
+	if text == "" {
+		return ""
+	}
+	return bareURLRe.ReplaceAllStringFunc(text, maskOneURL)
+}
+
+func maskOneURL(raw string) string {
+	raw = urlUserinfoRe.ReplaceAllString(raw, "${1}"+Redacted+"@")
+	raw = urlQueryParamRe.ReplaceAllStringFunc(raw, func(param string) string {
+		m := urlQueryParamRe.FindStringSubmatch(param)
+		sep, name := m[1], m[2]
+		if !sensitiveQueryParams[strings.ToLower(name)] {
+			return param
+		}
+		return sep + name + "=" + Redacted
+	})
+	return raw
+}
+
+// MaskAndTruncate masks the full string first (via MaskText, whose
+// per-line MaskLine already masks embedded URLs via MaskURLs), then
+// truncates the masked result to at most maxBytes bytes on a valid UTF-8
+// rune boundary. Masking before truncating ensures a secret is never left
+// half-redacted by a cut that lands inside it.
+func MaskAndTruncate(s string, maxBytes int) string {
+	masked := MaskText(s)
+	if len(masked) <= maxBytes || maxBytes <= 0 {
+		return masked
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(masked[cut]) {
+		cut--
+	}
+	return masked[:cut]
 }

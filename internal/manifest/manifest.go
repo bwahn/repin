@@ -135,10 +135,17 @@ type jsonFrame struct {
 	root     bool
 }
 
+// maxJSONDepth bounds the nesting depth checkJSONStructure will walk, per
+// the v0.3.0 PR1 task's "enforce max depth 64" requirement. A manifest
+// legitimately never nests anywhere near this deep; the bound exists purely
+// to fail closed against a hostile, deeply-nested document before it is
+// otherwise fully walked.
+const maxJSONDepth = 64
+
 // checkJSONStructure walks raw as a token stream (without building any Go
 // value) to reject duplicate keys at any nesting depth and non-exact-case
 // or unknown keys at the root. It also surfaces malformed JSON early with a
-// clear error.
+// clear error, and rejects documents nested deeper than maxJSONDepth.
 func checkJSONStructure(raw []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	var stack []*jsonFrame
@@ -164,8 +171,14 @@ func checkJSONStructure(raw []byte) error {
 		if delim, ok := tok.(json.Delim); ok {
 			switch delim {
 			case '{':
+				if len(stack) >= maxJSONDepth {
+					return fmt.Errorf("manifest: JSON nesting depth exceeds max %d", maxJSONDepth)
+				}
 				stack = append(stack, &jsonFrame{isObject: true, needKey: true, seen: map[string]bool{}, root: len(stack) == 0})
 			case '[':
+				if len(stack) >= maxJSONDepth {
+					return fmt.Errorf("manifest: JSON nesting depth exceeds max %d", maxJSONDepth)
+				}
 				stack = append(stack, &jsonFrame{isObject: false})
 			case '}', ']':
 				if len(stack) == 0 {

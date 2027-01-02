@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -434,5 +435,470 @@ func TestApacheNoApachectlUsed(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "bin", "apachectl")); err == nil {
 		t.Fatal("apachectl must never be staged/invoked by apachePreflight")
+	}
+}
+
+// ---- --json contract tests ----
+
+// decodeSingleJSONDoc asserts stdout contains exactly one valid JSON
+// document (a single value, followed only by the encoder's own trailing
+// newline and nothing else), and decodes it into a spec.CLIResult.
+func decodeSingleJSONDoc(t *testing.T, stdout []byte) spec.CLIResult {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader(stdout))
+	var env spec.CLIResult
+	if err := dec.Decode(&env); err != nil {
+		t.Fatalf("stdout is not a valid CLIResult JSON document: %v\noutput: %s", err, stdout)
+	}
+	if err := dec.Decode(new(struct{})); err != io.EOF {
+		t.Fatalf("stdout has stray content after the single JSON document (err=%v): %s", err, stdout)
+	}
+	return env
+}
+
+func TestJSONScanProducesSingleEnvelope(t *testing.T) {
+	procRoot := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"scan", "--proc-root", procRoot, "--state-dir", t.TempDir(), "--json"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("scan --json exit code = %d, stderr = %s", code, stderr.String())
+	}
+	env := decodeSingleJSONDoc(t, stdout.Bytes())
+	if env.Command != "scan" || env.ExitCode != 0 || env.Status != "ok" {
+		t.Fatalf("unexpected envelope: %+v", env)
+	}
+	resultJSON, err := json.Marshal(env.Result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var scanResult spec.CLIScanResult
+	if err := json.Unmarshal(resultJSON, &scanResult); err != nil {
+		t.Fatalf("decoding scan result: %v", err)
+	}
+	if scanResult.Instances == nil {
+		t.Fatal("scan.instances must be a non-nil (possibly empty) slice")
+	}
+
+	// Assert the raw encoding is "[]", never "null", for an empty scan.
+	if !bytes.Contains(resultJSON, []byte(`"instances":[]`)) {
+		t.Fatalf("expected instances to encode as [], got: %s", resultJSON)
+	}
+}
+
+func TestJSONVerifySucceedsWithoutRawKeyOrSignature(t *testing.T) {
+	dir := t.TempDir()
+	manifestJSON, pubB64 := signedManifest(t, basePayload(dir))
+	mPath := filepath.Join(dir, "valid.json")
+	pPath := filepath.Join(dir, "valid.pub")
+	writeFile(t, mPath, manifestJSON)
+	writeFile(t, pPath, pubB64)
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"verify", "--manifest", mPath, "--pubkey", pPath, "--allow-path", dir, "--json"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("verify --json exit code = %d, stderr = %s", code, stderr.String())
+	}
+	env := decodeSingleJSONDoc(t, stdout.Bytes())
+	if env.Command != "verify" || env.Status != "ok" {
+		t.Fatalf("unexpected envelope: %+v", env)
+	}
+
+	resultJSON, err := json.Marshal(env.Result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vr spec.CLIVerifyResult
+	if err := json.Unmarshal(resultJSON, &vr); err != nil {
+		t.Fatalf("decoding verify result: %v", err)
+	}
+	if !vr.SignatureValid || vr.KeyFingerprint == "" {
+		t.Fatalf("unexpected verify result: %+v", vr)
+	}
+	if len(vr.KeyFingerprint) != 16 {
+		t.Fatalf("key_fingerprint length = %d, want 16", len(vr.KeyFingerprint))
+	}
+
+	pub, _ := base64.StdEncoding.DecodeString(string(pubB64))
+	if bytes.Contains(resultJSON, pub) || bytes.Contains(stdout.Bytes(), []byte(base64.StdEncoding.EncodeToString(pub))) {
+		t.Fatal("verify --json output leaked the raw public key")
+	}
+	var m map[string]interface{}
+	if err := json.Unmarshal(manifestJSON, &m); err != nil {
+		t.Fatal(err)
+	}
+	if sig, ok := m["signature"].(string); ok && bytes.Contains(stdout.Bytes(), []byte(sig)) {
+		t.Fatal("verify --json output leaked the raw signature")
+	}
+}
+
+func TestJSONVerifyFailureEmitsErrorEnvelope(t *testing.T) {
+	dir := t.TempDir()
+	manifestJSON, pubB64 := signedManifest(t, basePayload(dir))
+	var m map[string]interface{}
+	if err := json.Unmarshal(manifestJSON, &m); err != nil {
+		t.Fatal(err)
+	}
+	m["task_id"] = "task-tampered"
+	tampered, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mPath := filepath.Join(dir, "tampered.json")
+	pPath := filepath.Join(dir, "tampered.pub")
+	writeFile(t, mPath, tampered)
+	writeFile(t, pPath, pubB64)
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"verify", "--manifest", mPath, "--pubkey", pPath, "--allow-path", dir, "--json"}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("tampered verify --json exit code = %d, want 1; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("verify --json must not write to stderr on a handled failure, got: %s", stderr.String())
+	}
+	env := decodeSingleJSONDoc(t, stdout.Bytes())
+	if env.ExitCode != 1 || env.Status != "refused" || env.Error == nil {
+		t.Fatalf("unexpected envelope for tampered verify: %+v", env)
+	}
+}
+
+func TestJSONApplyNoop(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := basePayload(dir)
+	payload.SymlinkPath = filepath.Join(dir, "java", "current")
+
+	versionDir := filepath.Join(dir, "java", "versions", payload.Artifact.Version)
+	if err := os.MkdirAll(versionDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(payload.SymlinkPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(versionDir, payload.SymlinkPath); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(dir, "state")
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	manifestJSON, pubB64 := signedManifest(t, payload)
+	mPath := filepath.Join(dir, "manifest.json")
+	pPath := filepath.Join(dir, "key.pub")
+	writeFile(t, mPath, manifestJSON)
+	writeFile(t, pPath, pubB64)
+
+	var stdout, stderr bytes.Buffer
+	code := runApply(context.Background(), []string{
+		"--manifest", mPath,
+		"--pubkey", pPath,
+		"--state-dir", stateDir,
+		"--allow-path", dir,
+		"--json",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("noop apply --json exit code = %d, want 0; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	env := decodeSingleJSONDoc(t, stdout.Bytes())
+	if env.ExitCode != 0 || env.Status != "ok" {
+		t.Fatalf("unexpected envelope: %+v", env)
+	}
+	resultJSON, err := json.Marshal(env.Result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ar spec.CLIApplyResult
+	if err := json.Unmarshal(resultJSON, &ar); err != nil {
+		t.Fatalf("decoding apply result: %v", err)
+	}
+	if !ar.Noop {
+		t.Fatalf("expected noop=true, got %+v", ar)
+	}
+}
+
+func TestJSONApplyPreflightFailure(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	nginxRoot := filepath.Join(dir, "nginx")
+	symlinkPath := filepath.Join(nginxRoot, "current")
+	if err := os.MkdirAll(filepath.Dir(symlinkPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldVersionDir := filepath.Join(nginxRoot, "versions", "1.24.0")
+	if err := os.MkdirAll(filepath.Join(oldVersionDir, "sbin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(oldVersionDir, symlinkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	newVersion := "1.26.0"
+	newVersionDir := filepath.Join(nginxRoot, "versions", newVersion)
+	fakeNginxScript(t, newVersionDir, 1, "nginx: [emerg] unknown directive")
+
+	nginxEtc := filepath.Join(dir, "etc")
+	if err := os.MkdirAll(nginxEtc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	payload := spec.ManifestPayload{
+		TaskID:      "task-nginx-preflight",
+		Target:      spec.TargetNginx,
+		SymlinkPath: symlinkPath,
+		ServiceName: "nginx-demo",
+		RunnerMode:  spec.RunnerModeDirect,
+		NginxPrefix: nginxEtc,
+		NginxConf:   filepath.Join(nginxEtc, "nginx.conf"),
+		Artifact: spec.ArtifactSpec{
+			Version: newVersion,
+			URL:     "https://example.test/artifacts/nginx-" + newVersion + ".tar.gz",
+			SHA256:  strings.Repeat("c", 64),
+		},
+		Healthcheck: spec.HealthcheckSpec{
+			HTTP: &spec.HTTPHealthcheck{URL: "http://127.0.0.1:18080/health", ExpectedStatus: 200, TimeoutSeconds: 5},
+		},
+		ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+	}
+
+	manifestJSON, pubB64 := signedManifest(t, payload)
+	mPath := filepath.Join(dir, "manifest.json")
+	pPath := filepath.Join(dir, "key.pub")
+	writeFile(t, mPath, manifestJSON)
+	writeFile(t, pPath, pubB64)
+
+	stateDir := filepath.Join(dir, "state")
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := runApply(context.Background(), []string{
+		"--manifest", mPath,
+		"--pubkey", pPath,
+		"--state-dir", stateDir,
+		"--allow-path", dir,
+		"--json",
+	}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("preflight-failing apply --json exit code = %d, want 1; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	env := decodeSingleJSONDoc(t, stdout.Bytes())
+	if env.Status != "refused" {
+		t.Fatalf("unexpected status: %+v", env)
+	}
+	resultJSON, err := json.Marshal(env.Result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ar spec.CLIApplyResult
+	if err := json.Unmarshal(resultJSON, &ar); err != nil {
+		t.Fatalf("decoding apply result: %v", err)
+	}
+	if !ar.Preflight.Executed || ar.Preflight.OK {
+		t.Fatalf("expected an executed, failing preflight, got %+v", ar.Preflight)
+	}
+	if strings.Contains(stdout.String(), "unknown directive") == false {
+		t.Fatalf("expected preflight stderr detail to surface in output: %s", stdout.String())
+	}
+}
+
+func TestJSONRollbackUnknownSnapshotFails(t *testing.T) {
+	dir := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	code := runRollback(context.Background(), []string{
+		"--state-dir", dir,
+		"--snapshot-id", "does-not-exist",
+		"--json",
+	}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("rollback --json of unknown snapshot exit code = %d, want 1; stderr = %s", code, stderr.String())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("rollback --json must not write to stderr on a handled failure, got: %s", stderr.String())
+	}
+	env := decodeSingleJSONDoc(t, stdout.Bytes())
+	if env.Command != "rollback" || env.ExitCode != 1 || env.Status != "refused" || env.Error == nil {
+		t.Fatalf("unexpected envelope: %+v", env)
+	}
+}
+
+func TestNonJSONOutputUnchanged(t *testing.T) {
+	procRoot := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"scan", "--proc-root", procRoot, "--state-dir", t.TempDir()}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("scan exit code = %d, stderr = %s", code, stderr.String())
+	}
+	var out map[string]interface{}
+	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+		t.Fatalf("scan output is not valid JSON: %v\noutput: %s", err, stdout.String())
+	}
+	if _, ok := out["schema_version"]; ok {
+		t.Fatalf("non-JSON-flag scan output must not use the --json envelope shape: %s", stdout.String())
+	}
+	if _, ok := out["Inventory"]; !ok {
+		t.Fatalf("non-JSON-flag scan output must keep its original shape (inventory.ScanResult): %s", stdout.String())
+	}
+}
+
+// fakeNginxDualBehaviorScript writes a fake nginx binary at dir/sbin/nginx
+// that succeeds for a preflight check ("-t" as argv[1]) but behaves
+// according to otherExit/otherStderr for every other invocation (stop via
+// directNginxStop is skipped entirely when no pidfile exists, so in
+// practice this only ever fires for "start").
+func fakeNginxDualBehaviorScript(t *testing.T, dir string, otherExit int, otherStderr string) {
+	t.Helper()
+	sbin := filepath.Join(dir, "sbin")
+	if err := os.MkdirAll(sbin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"-t\" ]; then\n  exit 0\nfi\n"
+	if otherStderr != "" {
+		script += "echo '" + otherStderr + "' >&2\n"
+	}
+	script += "exit " + string(rune('0'+otherExit)) + "\n"
+	if err := os.WriteFile(filepath.Join(sbin, "nginx"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// nginxApplySetup builds a common nginx "direct" runner_mode fixture: a
+// symlink at <dir>/nginx/current pointing at an existing old version
+// directory, a not-yet-existing new version directory (the caller must
+// populate <dir>/nginx/versions/<newVersion>/sbin/nginx itself, e.g. via
+// fakeNginxDualBehaviorScript), and a log-pattern-only healthcheck file
+// (which, with no HTTP healthcheck configured, is healthy as soon as it's
+// observed to exist — letting a successful restart pass its healthcheck
+// without a real listening nginx).
+func nginxApplySetup(t *testing.T, oldExit int) (dir, mPath, pPath, stateDir string) {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	nginxRoot := filepath.Join(dir, "nginx")
+	symlinkPath := filepath.Join(nginxRoot, "current")
+	if err := os.MkdirAll(filepath.Dir(symlinkPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldVersionDir := filepath.Join(nginxRoot, "versions", "1.24.0")
+	fakeNginxDualBehaviorScript(t, oldVersionDir, oldExit, "old version start failed")
+	if err := os.Symlink(oldVersionDir, symlinkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	nginxEtc := filepath.Join(dir, "etc")
+	logDir := filepath.Join(dir, "logs")
+	if err := os.MkdirAll(nginxEtc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(logDir, "access.log")
+	writeFile(t, logPath, []byte{})
+
+	newVersion := "1.26.0"
+	fakeNginxDualBehaviorScript(t, filepath.Join(nginxRoot, "versions", newVersion), 1, "new version start failed")
+
+	payload := spec.ManifestPayload{
+		TaskID:      "task-nginx-rollback",
+		Target:      spec.TargetNginx,
+		SymlinkPath: symlinkPath,
+		ServiceName: "nginx-demo",
+		RunnerMode:  spec.RunnerModeDirect,
+		NginxPrefix: nginxEtc,
+		NginxConf:   filepath.Join(nginxEtc, "nginx.conf"),
+		Artifact: spec.ArtifactSpec{
+			Version: newVersion,
+			URL:     "https://example.test/artifacts/nginx-" + newVersion + ".tar.gz",
+			SHA256:  strings.Repeat("d", 64),
+		},
+		Healthcheck: spec.HealthcheckSpec{
+			LogPattern: &spec.LogPatternHealthcheck{Path: logPath},
+		},
+		ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+	}
+
+	manifestJSON, pubB64 := signedManifest(t, payload)
+	mPath = filepath.Join(dir, "manifest.json")
+	pPath = filepath.Join(dir, "key.pub")
+	writeFile(t, mPath, manifestJSON)
+	writeFile(t, pPath, pubB64)
+
+	stateDir = filepath.Join(dir, "state")
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir, mPath, pPath, stateDir
+}
+
+func TestJSONApplyAutoRollbackSuccessExit2(t *testing.T) {
+	dir, mPath, pPath, stateDir := nginxApplySetup(t, 0) // old version's start succeeds, so rollback recovers
+
+	var stdout, stderr bytes.Buffer
+	code := runApply(context.Background(), []string{
+		"--manifest", mPath,
+		"--pubkey", pPath,
+		"--state-dir", stateDir,
+		"--allow-path", dir,
+		"--json",
+	}, &stdout, &stderr)
+	if code != 2 {
+		t.Fatalf("exit code = %d, want 2; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	env := decodeSingleJSONDoc(t, stdout.Bytes())
+	if env.Status != "rolled_back" {
+		t.Fatalf("unexpected status: %+v", env)
+	}
+	resultJSON, err := json.Marshal(env.Result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ar spec.CLIApplyResult
+	if err := json.Unmarshal(resultJSON, &ar); err != nil {
+		t.Fatalf("decoding apply result: %v", err)
+	}
+	if !ar.AutoRollback.Triggered || !ar.AutoRollback.OK {
+		t.Fatalf("expected a triggered, successful auto-rollback, got %+v", ar.AutoRollback)
+	}
+}
+
+func TestJSONApplyAutoRollbackFailureExit3(t *testing.T) {
+	dir, mPath, pPath, stateDir := nginxApplySetup(t, 1) // old version's start also fails: rollback cannot recover
+
+	var stdout, stderr bytes.Buffer
+	code := runApply(context.Background(), []string{
+		"--manifest", mPath,
+		"--pubkey", pPath,
+		"--state-dir", stateDir,
+		"--allow-path", dir,
+		"--json",
+	}, &stdout, &stderr)
+	if code != 3 {
+		t.Fatalf("exit code = %d, want 3; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	env := decodeSingleJSONDoc(t, stdout.Bytes())
+	if env.Status != "critical" || env.Error == nil {
+		t.Fatalf("unexpected envelope: %+v", env)
+	}
+	resultJSON, err := json.Marshal(env.Result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ar spec.CLIApplyResult
+	if err := json.Unmarshal(resultJSON, &ar); err != nil {
+		t.Fatalf("decoding apply result: %v", err)
+	}
+	if !ar.AutoRollback.Triggered || ar.AutoRollback.OK {
+		t.Fatalf("expected a triggered, failing auto-rollback, got %+v", ar.AutoRollback)
+	}
+	if !ar.InProgressState {
+		t.Fatalf("expected in_progress_state=true after a rollback_failed apply, got %+v", ar)
 	}
 }

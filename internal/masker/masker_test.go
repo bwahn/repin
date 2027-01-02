@@ -3,6 +3,7 @@ package masker
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 const redacted = "[REDACTED]"
@@ -343,14 +344,14 @@ func TestMaskLine(t *testing.T) {
 			wantNotHas: []string{"FAKE_SECRET_VALUE"},
 		},
 		{
-			name:       "fatal log pattern untouched",
-			in:         "FATAL java.lang.UnsupportedClassVersionError: Demo has been compiled by a more recent version",
-			wantHas:    []string{"UnsupportedClassVersionError"},
+			name:    "fatal log pattern untouched",
+			in:      "FATAL java.lang.UnsupportedClassVersionError: Demo has been compiled by a more recent version",
+			wantHas: []string{"UnsupportedClassVersionError"},
 		},
 		{
-			name:       "harmless lookalike inline key untouched",
-			in:         "maxThreads=200 tokenTimeoutSec=300 passwordExpiryDays=90",
-			wantHas:    []string{"maxThreads=200", "tokenTimeoutSec=300", "passwordExpiryDays=90"},
+			name:    "harmless lookalike inline key untouched",
+			in:      "maxThreads=200 tokenTimeoutSec=300 passwordExpiryDays=90",
+			wantHas: []string{"maxThreads=200", "tokenTimeoutSec=300", "passwordExpiryDays=90"},
 		},
 		{
 			name:       "nginx ssl_certificate_key directive",
@@ -395,14 +396,14 @@ func TestMaskLine(t *testing.T) {
 			wantNotHas: []string{"FAKE_BASIC_DO_NOT_USE"},
 		},
 		{
-			name:       "benign nginx ssl_certificate untouched",
-			in:         "ssl_certificate /etc/nginx/fullchain.pem;",
-			wantHas:    []string{"ssl_certificate /etc/nginx/fullchain.pem;"},
+			name:    "benign nginx ssl_certificate untouched",
+			in:      "ssl_certificate /etc/nginx/fullchain.pem;",
+			wantHas: []string{"ssl_certificate /etc/nginx/fullchain.pem;"},
 		},
 		{
-			name:       "benign apache SSLCertificateFile untouched",
-			in:         "SSLCertificateFile /etc/httpd/cert.pem",
-			wantHas:    []string{"SSLCertificateFile /etc/httpd/cert.pem"},
+			name:    "benign apache SSLCertificateFile untouched",
+			in:      "SSLCertificateFile /etc/httpd/cert.pem",
+			wantHas: []string{"SSLCertificateFile /etc/httpd/cert.pem"},
 		},
 	}
 	for _, c := range cases {
@@ -480,4 +481,86 @@ func TestIdempotency(t *testing.T) {
 	if got := MaskLine(lineIn); got != lineIn {
 		t.Errorf("MaskLine not idempotent: got %q, want %q", got, lineIn)
 	}
+}
+
+func TestMaskURLsRedactsUserinfoAndSensitiveQueryParams(t *testing.T) {
+	cases := []struct {
+		name     string
+		in       string
+		wantHas  []string
+		wantGone []string
+	}{
+		{
+			name:     "userinfo",
+			in:       "fetching https://svc-user:sekrit-pass@example.test/artifact.tar.gz",
+			wantHas:  []string{"https://" + redacted + "@example.test/artifact.tar.gz"},
+			wantGone: []string{"svc-user", "sekrit-pass"},
+		},
+		{
+			name:     "query token",
+			in:       "GET https://example.test/artifact.tar.gz?token=sekrit-value&other=1",
+			wantHas:  []string{"token=" + redacted},
+			wantGone: []string{"sekrit-value"},
+		},
+		{
+			name:     "x-amz-signature",
+			in:       "https://s3.example.test/obj?X-Amz-Signature=deadbeef&X-Amz-Credential=abc",
+			wantHas:  []string{redacted},
+			wantGone: []string{"deadbeef", "abc"},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := MaskURLs(c.in)
+			for _, want := range c.wantHas {
+				if !strings.Contains(got, want) {
+					t.Errorf("MaskURLs(%q) = %q, want substring %q", c.in, got, want)
+				}
+			}
+			for _, gone := range c.wantGone {
+				if strings.Contains(got, gone) {
+					t.Errorf("MaskURLs(%q) = %q, leaked %q", c.in, got, gone)
+				}
+			}
+		})
+	}
+}
+
+func TestMaskURLsPreservesPublicCertDirectives(t *testing.T) {
+	line := "ssl_certificate /etc/nginx/certs/public.crt;"
+	if got := MaskURLs(line); got != line {
+		t.Errorf("MaskURLs must not touch ssl_certificate directives: got %q, want %q", got, line)
+	}
+	if got := MaskLine("SSLCertificateFile /etc/apache2/certs/public.crt"); strings.Contains(got, redacted) {
+		t.Errorf("MaskLine must not redact SSLCertificateFile: got %q", got)
+	}
+}
+
+func TestMaskAndTruncate(t *testing.T) {
+	t.Run("masks secret even near truncation boundary", func(t *testing.T) {
+		prefix := strings.Repeat("a", 10)
+		secret := `password="sekrit-value-that-must-not-leak"`
+		in := prefix + " " + secret
+		got := MaskAndTruncate(in, len(prefix)+5)
+		if strings.Contains(got, "sekrit-value") {
+			t.Fatalf("MaskAndTruncate leaked a secret at the truncation boundary: %q", got)
+		}
+	})
+
+	t.Run("truncates on a valid UTF-8 rune boundary", func(t *testing.T) {
+		// "日本語" is three 3-byte runes; cutting at byte 4 would land mid-rune
+		// without boundary-aware truncation.
+		in := "日本語 rest of the line that keeps going"
+		got := MaskAndTruncate(in, 4)
+		if !utf8.ValidString(got) {
+			t.Fatalf("MaskAndTruncate produced invalid UTF-8: %q (%v)", got, []byte(got))
+		}
+	})
+
+	t.Run("no truncation needed", func(t *testing.T) {
+		in := "short line"
+		if got := MaskAndTruncate(in, 4096); got != in {
+			t.Errorf("MaskAndTruncate(%q, 4096) = %q, want unchanged", in, got)
+		}
+	})
 }

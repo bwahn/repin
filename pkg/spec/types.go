@@ -162,11 +162,19 @@ type SnapshotMetadata struct {
 	PreRestartLogOffset  int64  `json:"pre_restart_log_offset"`
 }
 
-// ExecutionResult is the outcome of running a subcommand.
+// ExecutionResult is the outcome of running a subcommand. SnapshotID,
+// PreviousTarget, DesiredTarget, and Idempotent are populated on a
+// best-effort basis by internal/swapper wherever that data is already known
+// at the point of return, for cmd/repin-agent's --json output
+// (pkg/spec/cli_output.go); none of them affect exit codes or control flow.
 type ExecutionResult struct {
-	ExitCode      int    `json:"exit_code"`
-	Status        string `json:"status"`
-	Phase         string `json:"phase"`
-	Message       string `json:"message"`
-	MaskedLogTail string `json:"masked_log_tail,omitempty"`
+	ExitCode       int    `json:"exit_code"`
+	Status         string `json:"status"`
+	Phase          string `json:"phase"`
+	Message        string `json:"message"`
+	MaskedLogTail  string `json:"masked_log_tail,omitempty"`
+	SnapshotID     string `json:"snapshot_id,omitempty"`
+	PreviousTarget string `json:"previous_target,omitempty"`
+	DesiredTarget  string `json:"desired_target,omitempty"`
+	Idempotent     bool   `json:"idempotent,omitempty"`
 }
