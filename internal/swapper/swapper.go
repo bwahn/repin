@@ -258,12 +258,15 @@ func Apply(ctx context.Context, req ApplyRequest, deps Dependencies) spec.Execut
 	newTargetClean := strings.TrimRight(req.NewVersionDir, string(filepath.Separator))
 
 	if prevTargetClean == newTargetClean {
-		return spec.ExecutionResult{ExitCode: spec.ExitSuccess, Status: "noop", Phase: "swap", Message: "target already at requested version"}
+		return spec.ExecutionResult{ExitCode: spec.ExitSuccess, Status: "noop", Phase: "swap", Message: "target already at requested version", PreviousTarget: prevTargetClean, DesiredTarget: newTargetClean}
 	}
 
 	if deps.Preflight != nil {
 		if err := deps.Preflight(ctx, req); err != nil {
-			return refused("preflight", err.Error())
+			r := refused("preflight", err.Error())
+			r.PreviousTarget = prevTargetClean
+			r.DesiredTarget = newTargetClean
+			return r
 		}
 	}
 
@@ -302,13 +305,13 @@ func Apply(ctx context.Context, req ApplyRequest, deps Dependencies) spec.Execut
 	if err := deps.Runner.Stop(ctx, env); err != nil {
 		st.InProgress.Phase = phaseStopFailed
 		_ = atomicWriteJSON(statePath, st)
-		return spec.ExecutionResult{ExitCode: spec.ExitCriticalFailure, Status: "stop_failed", Phase: phaseStopFailed, Message: maskLine(fmt.Sprintf("stop failed, symlink unchanged: %v", err))}
+		return spec.ExecutionResult{ExitCode: spec.ExitCriticalFailure, Status: "stop_failed", Phase: phaseStopFailed, Message: maskLine(fmt.Sprintf("stop failed, symlink unchanged: %v", err)), SnapshotID: snapshotID, PreviousTarget: prevTargetClean, DesiredTarget: newTargetClean}
 	}
 
 	if err := atomicSymlinkSwap(req.SymlinkPath, newTargetClean); err != nil {
 		st.InProgress.Phase = phaseSwapFailed
 		_ = atomicWriteJSON(statePath, st)
-		return spec.ExecutionResult{ExitCode: spec.ExitCriticalFailure, Status: "swap_failed", Phase: phaseSwapFailed, Message: maskLine(fmt.Sprintf("symlink swap failed: %v", err))}
+		return spec.ExecutionResult{ExitCode: spec.ExitCriticalFailure, Status: "swap_failed", Phase: phaseSwapFailed, Message: maskLine(fmt.Sprintf("symlink swap failed: %v", err)), SnapshotID: snapshotID, PreviousTarget: prevTargetClean, DesiredTarget: newTargetClean}
 	}
 
 	offset, _ := health.CaptureOffset(req.LogPath)
@@ -318,7 +321,9 @@ func Apply(ctx context.Context, req ApplyRequest, deps Dependencies) spec.Execut
 	fatalPatterns := mergeFatalPatterns(req.FatalLogPatterns)
 
 	if err := deps.Runner.Start(ctx, env); err != nil {
-		return runRollback(ctx, deps, params, meta, statePath, metaPath, req.Healthcheck, fatalPatterns, req.HealthTimeout, req.LogPath, fmt.Sprintf("start failed: %v", err))
+		r := runRollback(ctx, deps, params, meta, statePath, metaPath, req.Healthcheck, fatalPatterns, req.HealthTimeout, req.LogPath, fmt.Sprintf("start failed: %v", err))
+		r.SnapshotID, r.PreviousTarget, r.DesiredTarget = snapshotID, prevTargetClean, newTargetClean
+		return r
 	}
 
 	result := checkHealth(ctx, deps, req.Healthcheck, fatalPatterns, offset, req.HealthTimeout)
@@ -327,12 +332,14 @@ func Apply(ctx context.Context, req ApplyRequest, deps Dependencies) spec.Execut
 		st.LastSuccessfulTaskID = req.TaskID
 		st.InProgress = nil
 		if err := atomicWriteJSON(statePath, st); err != nil {
-			return spec.ExecutionResult{ExitCode: spec.ExitCriticalFailure, Status: "state_write_failed", Phase: "commit", Message: maskLine(err.Error())}
+			return spec.ExecutionResult{ExitCode: spec.ExitCriticalFailure, Status: "state_write_failed", Phase: "commit", Message: maskLine(err.Error()), SnapshotID: snapshotID, PreviousTarget: prevTargetClean, DesiredTarget: newTargetClean}
 		}
-		return spec.ExecutionResult{ExitCode: spec.ExitSuccess, Status: "healthy", Phase: "healthcheck", Message: "apply succeeded", MaskedLogTail: result.MaskedLogTail}
+		return spec.ExecutionResult{ExitCode: spec.ExitSuccess, Status: "healthy", Phase: "healthcheck", Message: "apply succeeded", MaskedLogTail: result.MaskedLogTail, SnapshotID: snapshotID, PreviousTarget: prevTargetClean, DesiredTarget: newTargetClean}
 	}
 
-	return runRollback(ctx, deps, params, meta, statePath, metaPath, req.Healthcheck, fatalPatterns, req.HealthTimeout, req.LogPath, fmt.Sprintf("healthcheck failed: %s (%s)", result.Status, result.MatchedPattern))
+	r := runRollback(ctx, deps, params, meta, statePath, metaPath, req.Healthcheck, fatalPatterns, req.HealthTimeout, req.LogPath, fmt.Sprintf("healthcheck failed: %s (%s)", result.Status, result.MatchedPattern))
+	r.SnapshotID, r.PreviousTarget, r.DesiredTarget = snapshotID, prevTargetClean, newTargetClean
+	return r
 }
 
 // runRollback is the shared tail of Apply's auto-rollback and the standalone
@@ -346,6 +353,14 @@ func runRollback(ctx context.Context, deps Dependencies, params targetParams, me
 	}
 	_ = atomicWriteJSON(statePath, st)
 
+	// currentClean/prevClean/idempotent are filled in below, once known;
+	// fail (and the final success return) close over them by reference so
+	// every spec.ExecutionResult this function returns carries them,
+	// including the one early failure path (Readlink) before they're set,
+	// where they stay at their zero values.
+	var currentClean, prevClean string
+	var idempotent bool
+
 	fail := func(detail string) spec.ExecutionResult {
 		st.InProgress.Phase = phaseRollbackFailed
 		_ = atomicWriteJSON(statePath, st)
@@ -353,15 +368,16 @@ func runRollback(ctx context.Context, deps Dependencies, params targetParams, me
 		if detail != "" {
 			msg = reason + "; " + detail
 		}
-		return spec.ExecutionResult{ExitCode: spec.ExitCriticalFailure, Status: "rollback_failed", Phase: phaseRollbackFailed, Message: maskLine(msg)}
+		return spec.ExecutionResult{ExitCode: spec.ExitCriticalFailure, Status: "rollback_failed", Phase: phaseRollbackFailed, Message: maskLine(msg), PreviousTarget: currentClean, DesiredTarget: prevClean, Idempotent: idempotent}
 	}
 
 	current, err := os.Readlink(params.SymlinkPath)
 	if err != nil {
 		return fail(fmt.Sprintf("reading current symlink target: %v", err))
 	}
-	currentClean := strings.TrimRight(current, string(filepath.Separator))
-	prevClean := strings.TrimRight(meta.PreviousTargetPath, string(filepath.Separator))
+	currentClean = strings.TrimRight(current, string(filepath.Separator))
+	prevClean = strings.TrimRight(meta.PreviousTargetPath, string(filepath.Separator))
+	idempotent = currentClean == prevClean
 
 	// Stop unconditionally, before deciding whether the symlink itself
 	// needs swapping: whatever process is currently running (the failed
@@ -405,7 +421,7 @@ func runRollback(ctx context.Context, deps Dependencies, params targetParams, me
 
 	st.InProgress = nil
 	_ = atomicWriteJSON(statePath, st)
-	return spec.ExecutionResult{ExitCode: spec.ExitRolledBack, Status: "rolled_back", Phase: "healthcheck", Message: maskLine(reason), MaskedLogTail: result.MaskedLogTail}
+	return spec.ExecutionResult{ExitCode: spec.ExitRolledBack, Status: "rolled_back", Phase: "healthcheck", Message: maskLine(reason), MaskedLogTail: result.MaskedLogTail, PreviousTarget: currentClean, DesiredTarget: prevClean, Idempotent: idempotent}
 }
 
 // Rollback performs a standalone, operator-triggered (or crash-recovery)
@@ -443,6 +459,7 @@ func Rollback(ctx context.Context, snapshotID string, req RollbackRequest, deps 
 
 	fatalPatterns := mergeFatalPatterns(req.FatalLogPatterns)
 	result := runRollback(ctx, deps, req.targetParams(), meta, statePath, metaPath, req.Healthcheck, fatalPatterns, req.HealthTimeout, req.LogPath, "operator rollback")
+	result.SnapshotID = snapshotID
 	if result.ExitCode == spec.ExitRolledBack {
 		// A standalone rollback that succeeds is a clean `rollback`
 		// completion (exit 0), not an apply's auto-rollback (exit 2).

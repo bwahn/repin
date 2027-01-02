@@ -1098,3 +1098,80 @@ func TestVerify_ApacheFieldValidation(t *testing.T) {
 		}
 	})
 }
+
+func TestCheckJSONStructure_NestedDuplicateKey(t *testing.T) {
+	raw := []byte(`{"task_id":"a","artifact":{"version":"1","version":"2"},"signature":"x"}`)
+	if err := checkJSONStructure(raw); err == nil {
+		t.Fatal("expected error for nested duplicate key, got nil")
+	}
+}
+
+func TestCheckJSONStructure_ArrayElementDuplicateKey(t *testing.T) {
+	raw := []byte(`{"task_id":"a","fatal_log_patterns":[{"a":1,"a":2}],"signature":"x"}`)
+	if err := checkJSONStructure(raw); err == nil {
+		t.Fatal("expected error for duplicate key inside an array element, got nil")
+	}
+}
+
+func TestCheckJSONStructure_UnicodeEscapedDuplicateKey(t *testing.T) {
+	// "\u0061" decodes to "a", so this is a duplicate "task_id"/"task_id"
+	// pair hidden behind a unicode escape in the key name's value... here
+	// the duplicate is the top-level key itself, written once literally and
+	// once via a unicode escape of the same characters.
+	raw := []byte(`{"t\u0061sk_id":"a","task_id":"b","signature":"x"}`)
+	if err := checkJSONStructure(raw); err == nil {
+		t.Fatal("expected error for unicode-escaped duplicate key, got nil")
+	}
+}
+
+func TestCheckJSONStructure_TrailingGarbageAfterObject(t *testing.T) {
+	raw := []byte(`{"task_id":"a","signature":"x"}{}`)
+	// checkJSONStructure itself only walks tokens and does not reject
+	// trailing data (that is Verify's separate io.EOF check via a second
+	// dec.Decode); assert it does not error here, then assert Verify (the
+	// full pipeline) does, exercising both layers explicitly.
+	if err := checkJSONStructure(raw); err != nil {
+		t.Fatalf("checkJSONStructure unexpectedly rejected trailing garbage on its own: %v", err)
+	}
+
+	tomcatRoot, javaRoot := testRoots(t)
+	pub, _, _ := ed25519.GenerateKey(nil)
+	if _, err := Verify(raw, pub, baseOptions([]string{tomcatRoot, javaRoot})); err == nil {
+		t.Fatal("expected Verify to reject trailing garbage after the JSON object, got nil")
+	}
+}
+
+func TestCheckJSONStructure_ExcessiveDepthRejected(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`{"task_id":"a","signature":"x","artifact":`)
+	for i := 0; i < maxJSONDepth+2; i++ {
+		b.WriteString(`{"x":`)
+	}
+	b.WriteString(`1`)
+	for i := 0; i < maxJSONDepth+2; i++ {
+		b.WriteString(`}`)
+	}
+	b.WriteString(`}`)
+
+	if err := checkJSONStructure([]byte(b.String())); err == nil {
+		t.Fatal("expected error for excessive JSON nesting depth, got nil")
+	}
+}
+
+func TestCheckJSONStructure_WithinDepthLimitAccepted(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`{"task_id":"a","signature":"x","artifact":`)
+	depth := maxJSONDepth - 2
+	for i := 0; i < depth; i++ {
+		b.WriteString(`{"x":`)
+	}
+	b.WriteString(`1`)
+	for i := 0; i < depth; i++ {
+		b.WriteString(`}`)
+	}
+	b.WriteString(`}`)
+
+	if err := checkJSONStructure([]byte(b.String())); err != nil {
+		t.Fatalf("unexpected error within the depth limit: %v", err)
+	}
+}

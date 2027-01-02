@@ -9,8 +9,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -34,6 +37,22 @@ import (
 // version is the repin-agent build version, reported by the "version"
 // subcommand per docs/architecture.md / Makefile.
 const version = "0.1.0"
+
+// agentVersion is the CLIResult.AgentVersion reported in --json output,
+// overridden at build time via -ldflags "-X main.agentVersion=...".
+var agentVersion = "dev"
+
+// maskedErrorMessage bounds and masks a free-text error message for the
+// CLIError.Message field, per the v0.3.0 PR1 task's "512 bytes for
+// reason/error messages" truncation bound.
+const maskedErrorMessageMaxBytes = 512
+
+// maskedReasonMaxBytes bounds healthcheck/auto-rollback reason text the
+// same way.
+const maskedReasonMaxBytes = 512
+
+// maskedStderrMaxBytes bounds preflight stderr_redacted text.
+const maskedStderrMaxBytes = 4096
 
 // maxPubkeyFileBytes bounds the pubkey file read. A base64-encoded raw
 // 32-byte Ed25519 public key is well under 100 bytes; this is a generous
@@ -129,13 +148,99 @@ func printJSON(w io.Writer, v interface{}) {
 	_ = enc.Encode(v)
 }
 
+// cliStatus maps an exit code (and, for the exit-0 case, the underlying
+// spec.ExecutionResult.Status, where one exists) to a CLIResult.Status
+// value.
+func cliStatus(exitCode int, underlyingStatus string) string {
+	switch exitCode {
+	case spec.ExitSuccess:
+		if underlyingStatus == "rolled_back" {
+			return spec.CLIStatusRolledBack
+		}
+		return spec.CLIStatusOK
+	case spec.ExitValidationOrRefused:
+		return spec.CLIStatusRefused
+	case spec.ExitRolledBack:
+		return spec.CLIStatusRolledBack
+	case spec.ExitCriticalFailure:
+		return spec.CLIStatusCritical
+	default:
+		return spec.CLIStatusError
+	}
+}
+
+// emitJSONError writes a --json envelope for a failed command that never
+// produced a typed result (scan/verify, or an early apply/rollback
+// refusal): Error is populated, Result is omitted.
+func emitJSONError(stdout io.Writer, command string, started time.Time, exitCode int, stage string, err error) int {
+	finished := time.Now().UTC()
+	env := spec.CLIResult{
+		SchemaVersion: spec.CLISchemaVersion,
+		Kind:          spec.CLIKindResult,
+		Command:       command,
+		AgentVersion:  agentVersion,
+		StartedAt:     started.UTC().Format(time.RFC3339),
+		FinishedAt:    finished.Format(time.RFC3339),
+		DurationMs:    finished.Sub(started).Milliseconds(),
+		ExitCode:      exitCode,
+		Status:        cliStatus(exitCode, ""),
+		Error: &spec.CLIError{
+			Code:    cliStatus(exitCode, ""),
+			Stage:   stage,
+			Message: masker.MaskAndTruncate(err.Error(), maskedErrorMessageMaxBytes),
+		},
+	}
+	printJSON(stdout, env)
+	return exitCode
+}
+
+// emitJSONResult writes a --json envelope carrying a typed result
+// (scan/verify success, or apply/rollback regardless of outcome). errStage
+// and errMsg, when errMsg is non-empty, populate Error alongside Result.
+func emitJSONResult(stdout io.Writer, command string, started time.Time, exitCode int, underlyingStatus string, result interface{}, errStage, errMsg string) int {
+	finished := time.Now().UTC()
+	status := cliStatus(exitCode, underlyingStatus)
+	env := spec.CLIResult{
+		SchemaVersion: spec.CLISchemaVersion,
+		Kind:          spec.CLIKindResult,
+		Command:       command,
+		AgentVersion:  agentVersion,
+		StartedAt:     started.UTC().Format(time.RFC3339),
+		FinishedAt:    finished.Format(time.RFC3339),
+		DurationMs:    finished.Sub(started).Milliseconds(),
+		ExitCode:      exitCode,
+		Status:        status,
+		Result:        result,
+	}
+	if errMsg != "" {
+		env.Error = &spec.CLIError{
+			Code:    status,
+			Stage:   errStage,
+			Message: masker.MaskAndTruncate(errMsg, maskedErrorMessageMaxBytes),
+		}
+	}
+	printJSON(stdout, env)
+	return exitCode
+}
+
+// keyFingerprint returns the first 16 lowercase hex characters of the
+// SHA-256 of the decoded raw 32-byte Ed25519 public key, per the v0.3.0 PR1
+// CLI JSON schema's verify.key_fingerprint field. The raw key itself is
+// never included in any --json output.
+func keyFingerprint(pub ed25519.PublicKey) string {
+	sum := sha256.Sum256(pub)
+	return hex.EncodeToString(sum[:])[:16]
+}
+
 // ---- scan ----
 
 func runScan(args []string, stdout, stderr io.Writer) int {
+	started := time.Now()
 	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	procRoot := fs.String("proc-root", "/proc", "root to scan for PID directories")
 	stateDir := fs.String("state-dir", "/var/lib/repin", "repin state directory (read-only for scan)")
+	jsonOut := fs.Bool("json", false, "emit a single JSON result document to stdout")
 	var allowPaths stringSlice
 	fs.Var(&allowPaths, "allow-path", "explicit allowlisted root (repeatable); demo/tests only")
 	if err := fs.Parse(args); err != nil {
@@ -149,8 +254,18 @@ func runScan(args []string, stdout, stderr io.Writer) int {
 
 	result, err := inventory.NewScanner(cfg).Scan()
 	if err != nil {
+		if *jsonOut {
+			return emitJSONError(stdout, "scan", started, 1, spec.StageInternal, err)
+		}
 		fmt.Fprintln(stderr, maskErr(err))
 		return 1
+	}
+	if *jsonOut {
+		instances := result.Inventory.Instances
+		if instances == nil {
+			instances = []spec.InstanceInfo{}
+		}
+		return emitJSONResult(stdout, "scan", started, 0, "", spec.CLIScanResult{Instances: instances}, "", "")
 	}
 	printJSON(stdout, result)
 	return 0
@@ -159,30 +274,36 @@ func runScan(args []string, stdout, stderr io.Writer) int {
 // ---- verify ----
 
 func runVerify(args []string, stdout, stderr io.Writer) int {
+	started := time.Now()
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	manifestPath := fs.String("manifest", "", "path to the manifest JSON file (required)")
 	pubkeyPath := fs.String("pubkey", "", "path to the base64-encoded Ed25519 public key file (required)")
 	allowLocal := fs.Bool("allow-local-artifact", false, "permit artifact.local_path in the manifest")
+	jsonOut := fs.Bool("json", false, "emit a single JSON result document to stdout")
 	var allowPaths stringSlice
 	fs.Var(&allowPaths, "allow-path", "explicit allowlisted root (repeatable); demo/tests only")
 	if err := fs.Parse(args); err != nil {
 		return 1
 	}
-	if *manifestPath == "" || *pubkeyPath == "" {
-		fmt.Fprintln(stderr, "verify: --manifest and --pubkey are required")
+	fail := func(stage string, err error) int {
+		if *jsonOut {
+			return emitJSONError(stdout, "verify", started, 1, stage, err)
+		}
+		fmt.Fprintln(stderr, maskErr(err))
 		return 1
+	}
+	if *manifestPath == "" || *pubkeyPath == "" {
+		return fail(spec.StageFlagParse, errors.New("verify: --manifest and --pubkey are required"))
 	}
 
 	raw, err := readBounded(*manifestPath, manifest.MaxManifestBytes)
 	if err != nil {
-		fmt.Fprintln(stderr, maskErr(err))
-		return 1
+		return fail(spec.StageManifestRead, err)
 	}
 	pub, err := loadPubkey(*pubkeyPath)
 	if err != nil {
-		fmt.Fprintln(stderr, maskErr(err))
-		return 1
+		return fail(spec.StageManifestRead, err)
 	}
 
 	opts := manifest.Options{AllowLocalArtifact: *allowLocal}
@@ -192,11 +313,30 @@ func runVerify(args []string, stdout, stderr io.Writer) int {
 
 	m, err := manifest.Verify(raw, pub, opts)
 	if err != nil {
-		fmt.Fprintln(stderr, maskErr(err))
-		return 1
+		return fail(spec.StageVerify, err)
 	}
-	printJSON(stdout, m)
-	return 0
+
+	if !*jsonOut {
+		printJSON(stdout, m)
+		return 0
+	}
+
+	sourceType := "https"
+	if m.Artifact.LocalPath != "" {
+		sourceType = "local"
+	}
+	result := spec.CLIVerifyResult{
+		ManifestID:         m.TaskID,
+		Target:             string(m.Target),
+		RunnerMode:         string(m.RunnerMode),
+		Version:            m.Artifact.Version,
+		ExpiresAt:          m.ExpiresAt,
+		SignatureValid:     true,
+		SHA256Verified:     true,
+		KeyFingerprint:     keyFingerprint(pub),
+		ArtifactSourceType: sourceType,
+	}
+	return emitJSONResult(stdout, "verify", started, 0, "", result, "", "")
 }
 
 // ---- layout classification (MANAGED/UNMANAGED), mirroring
@@ -353,6 +493,32 @@ func runPreflightCmd(ctx context.Context, bin string, argv []string) (string, er
 	return strings.TrimRight(stderr.String(), "\n"), err
 }
 
+// preflightOutcome is the structured detail of a single nginx/apache
+// preflight run, used to populate spec.CLIPreflightResult for --json output.
+// Duration/ExitCode/Stderr are meaningful only when Executed is true.
+type preflightOutcome struct {
+	Executed bool
+	OK       bool
+	ExitCode int
+	Duration time.Duration
+	Stderr   string
+}
+
+// exitCodeFromErr extracts a process exit code from a preflight run's
+// error, matching exec.Command's own convention (0 on success; -1 when no
+// exit code is available, e.g. the process never started or ctx killed it
+// before exit).
+func exitCodeFromErr(err error) int {
+	if err == nil {
+		return 0
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.ExitCode()
+	}
+	return -1
+}
+
 // nginxPreflight is wired as swapper.Dependencies.Preflight. For any
 // non-nginx target it is a no-op (nil error), leaving tomcat/jdk apply
 // behavior unchanged. For target=nginx it runs the fixed `nginx -t -p
@@ -361,26 +527,37 @@ func runPreflightCmd(ctx context.Context, bin string, argv []string) (string, er
 // called, with stderr captured and masked line-by-line before being
 // surfaced in the returned error.
 func nginxPreflight(ctx context.Context, req swapper.ApplyRequest) error {
+	_, err := nginxPreflightDetailed(ctx, req)
+	return err
+}
+
+// nginxPreflightDetailed is nginxPreflight's implementation, additionally
+// returning the structured preflightOutcome consumed by runApply's --json
+// output.
+func nginxPreflightDetailed(ctx context.Context, req swapper.ApplyRequest) (preflightOutcome, error) {
 	if req.Target != spec.TargetNginx {
-		return nil
+		return preflightOutcome{}, nil
 	}
 	argv, err := adapter.NginxPreflightArgs(req.NginxPrefix, req.NginxConf)
 	if err != nil {
-		return err
+		return preflightOutcome{}, err
 	}
 	bin := filepath.Join(req.NewVersionDir, "sbin", "nginx")
 	if err := adapter.ValidateNginxBinary(bin); err != nil {
-		return err
+		return preflightOutcome{}, err
 	}
 
 	pctx, cancel := context.WithTimeout(ctx, nginxPreflightTimeout)
 	defer cancel()
 
+	start := time.Now()
 	stderr, err := runPreflightCmd(pctx, bin, argv)
+	masked := masker.MaskAndTruncate(stderr, maskedStderrMaxBytes)
+	outcome := preflightOutcome{Executed: true, OK: err == nil, ExitCode: exitCodeFromErr(err), Duration: time.Since(start), Stderr: masked}
 	if err != nil {
-		return fmt.Errorf("nginx -t failed: %v: %s", err, masker.MaskText(stderr))
+		return outcome, fmt.Errorf("nginx -t failed: %v: %s", err, masked)
 	}
-	return nil
+	return outcome, nil
 }
 
 // apachePreflightTimeout mirrors nginxPreflightTimeout exactly (same 15s
@@ -398,42 +575,66 @@ const apachePreflightTimeout = 15 * time.Second
 // shell wrapper on many distros, and this package calls the real httpd
 // binary directly.
 func apachePreflight(ctx context.Context, req swapper.ApplyRequest) error {
+	_, err := apachePreflightDetailed(ctx, req)
+	return err
+}
+
+// apachePreflightDetailed is apachePreflight's implementation, additionally
+// returning the structured preflightOutcome consumed by runApply's --json
+// output.
+func apachePreflightDetailed(ctx context.Context, req swapper.ApplyRequest) (preflightOutcome, error) {
 	if req.Target != spec.TargetApache {
-		return nil
+		return preflightOutcome{}, nil
 	}
 	argv, err := adapter.ApachePreflightArgs(req.ApacheServerRoot, req.ApacheConf)
 	if err != nil {
-		return err
+		return preflightOutcome{}, err
 	}
 	bin := filepath.Join(req.NewVersionDir, "bin", "httpd")
 	if err := adapter.ValidateApacheBinary(bin); err != nil {
-		return err
+		return preflightOutcome{}, err
 	}
 
 	pctx, cancel := context.WithTimeout(ctx, apachePreflightTimeout)
 	defer cancel()
 
+	start := time.Now()
 	stderr, err := runPreflightCmd(pctx, bin, argv)
+	masked := masker.MaskAndTruncate(stderr, maskedStderrMaxBytes)
+	outcome := preflightOutcome{Executed: true, OK: err == nil, ExitCode: exitCodeFromErr(err), Duration: time.Since(start), Stderr: masked}
 	if err != nil {
-		return fmt.Errorf("httpd -t failed: %v: %s", err, masker.MaskText(stderr))
+		return outcome, fmt.Errorf("httpd -t failed: %v: %s", err, masked)
 	}
-	return nil
+	return outcome, nil
 }
 
-// applyPreflight runs every target's own Preflight gate in turn. Each of
-// nginxPreflight/apachePreflight is a no-op for every target but its own,
-// so composing them here is equivalent to dispatching on req.Target, without
+// applyPreflight runs every target's own Preflight gate in turn, recording
+// whichever one actually executed (at most one of nginx/apache ever does,
+// since both are no-ops outside their own req.Target) into *out for
+// runApply's --json output. Each of nginxPreflightDetailed/
+// apachePreflightDetailed is a no-op for every target but its own, so
+// composing them here is equivalent to dispatching on req.Target, without
 // duplicating that dispatch.
-func applyPreflight(ctx context.Context, req swapper.ApplyRequest) error {
-	if err := nginxPreflight(ctx, req); err != nil {
-		return err
+func applyPreflight(ctx context.Context, req swapper.ApplyRequest, out *preflightOutcome) error {
+	if o, err := nginxPreflightDetailed(ctx, req); o.Executed || err != nil {
+		*out = o
+		if err != nil {
+			return err
+		}
 	}
-	return apachePreflight(ctx, req)
+	if o, err := apachePreflightDetailed(ctx, req); o.Executed || err != nil {
+		*out = o
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ---- apply ----
 
 func runApply(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	started := time.Now()
 	fs := flag.NewFlagSet("apply", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	manifestPath := fs.String("manifest", "", "path to the manifest JSON file (required)")
@@ -442,14 +643,21 @@ func runApply(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	stateDir := fs.String("state-dir", artifact.DefaultStateDir, "repin state directory")
 	javaHome := fs.String("java-home", "", "JAVA_HOME to run catalina.sh with (required for target=tomcat, runner_mode=catalina)")
 	healthTimeout := fs.Duration("health-timeout", 60*time.Second, "healthcheck timeout if the manifest sets no healthcheck.http.timeout_seconds")
+	jsonOut := fs.Bool("json", false, "emit a single JSON result document to stdout")
 	var allowPaths stringSlice
 	fs.Var(&allowPaths, "allow-path", "explicit allowlisted root (repeatable); demo/tests only")
 	if err := fs.Parse(args); err != nil {
 		return 1
 	}
-	if *manifestPath == "" || *pubkeyPath == "" {
-		fmt.Fprintln(stderr, "apply: --manifest and --pubkey are required")
+	fail := func(stage string, err error) int {
+		if *jsonOut {
+			return emitJSONError(stdout, "apply", started, 1, stage, err)
+		}
+		fmt.Fprintln(stderr, maskErr(err))
 		return 1
+	}
+	if *manifestPath == "" || *pubkeyPath == "" {
+		return fail(spec.StageFlagParse, errors.New("apply: --manifest and --pubkey are required"))
 	}
 	effectiveAllowPaths := []string(allowPaths)
 	if len(effectiveAllowPaths) == 0 {
@@ -461,13 +669,11 @@ func runApply(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	// docs/architecture.md "TOCTOU note".
 	raw, err := readBounded(*manifestPath, manifest.MaxManifestBytes)
 	if err != nil {
-		fmt.Fprintln(stderr, maskErr(err))
-		return 1
+		return fail(spec.StageManifestRead, err)
 	}
 	pub, err := loadPubkey(*pubkeyPath)
 	if err != nil {
-		fmt.Fprintln(stderr, maskErr(err))
-		return 1
+		return fail(spec.StageManifestRead, err)
 	}
 
 	mOpts := manifest.Options{AllowLocalArtifact: *allowLocal}
@@ -476,18 +682,15 @@ func runApply(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 	m, err := manifest.Verify(raw, pub, mOpts)
 	if err != nil {
-		fmt.Fprintln(stderr, maskErr(err))
-		return 1
+		return fail(spec.StageVerify, err)
 	}
 
 	if status, reason := classifyManaged(m.ManifestPayload, mOpts.AllowPaths); status != spec.LayoutManaged {
-		fmt.Fprintln(stderr, maskErr(fmt.Errorf("refusing UNMANAGED target: %s", reason)))
-		return 1
+		return fail(spec.StageClassify, fmt.Errorf("refusing UNMANAGED target: %s", reason))
 	}
 
 	if m.Target == spec.TargetTomcat && m.RunnerMode == spec.RunnerModeCatalina && *javaHome == "" {
-		fmt.Fprintln(stderr, "apply: --java-home is required for target=tomcat with runner_mode=catalina")
-		return 1
+		return fail(spec.StageFlagParse, errors.New("apply: --java-home is required for target=tomcat with runner_mode=catalina"))
 	}
 
 	targetRoot := filepath.Dir(strings.TrimRight(m.SymlinkPath, "/"))
@@ -505,8 +708,7 @@ func runApply(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 	stageResult, err := artifact.Stage(stageReq, aOpts)
 	if err != nil {
-		fmt.Fprintln(stderr, maskErr(err))
-		return 1
+		return fail(spec.StageStage, err)
 	}
 
 	logPath := ""
@@ -538,28 +740,123 @@ func runApply(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		HealthTimeout:    timeout,
 		LogPath:          logPath,
 	}
-	deps := swapper.Dependencies{StateDir: *stateDir, Preflight: applyPreflight}
+	var pfOutcome preflightOutcome
+	deps := swapper.Dependencies{
+		StateDir: *stateDir,
+		Preflight: func(ctx context.Context, req swapper.ApplyRequest) error {
+			return applyPreflight(ctx, req, &pfOutcome)
+		},
+	}
 	if effectiveAllowPaths != nil {
 		deps.AllowPaths = effectiveAllowPaths
 	}
 
 	result := swapper.Apply(ctx, applyReq, deps)
-	printJSON(stdout, result)
-	return result.ExitCode
+	if !*jsonOut {
+		printJSON(stdout, result)
+		return result.ExitCode
+	}
+
+	cliResult := buildCLIApplyResult(m, result, pfOutcome)
+	errStage, errMsg := "", ""
+	if result.ExitCode != spec.ExitSuccess {
+		errStage, errMsg = applyErrorStage(result), result.Message
+	}
+	return emitJSONResult(stdout, "apply", started, result.ExitCode, result.Status, cliResult, errStage, errMsg)
+}
+
+// applyErrorStage maps a non-success spec.ExecutionResult.Status (as set by
+// internal/swapper) to the closest matching CLIError.Stage value.
+func applyErrorStage(result spec.ExecutionResult) string {
+	switch result.Status {
+	case "refused":
+		switch result.Phase {
+		case "preflight":
+			return spec.StagePreflight
+		case "lock":
+			return spec.StageLock
+		default:
+			return spec.StageInternal
+		}
+	case "stop_failed", "rolling_back", "rollback_failed":
+		return spec.StageStop
+	case "swap_failed":
+		return spec.StageSwap
+	case "rolled_back":
+		return spec.StageRollback
+	default:
+		return spec.StageInternal
+	}
+}
+
+// buildCLIApplyResult maps a verified manifest, the swapper.Apply
+// spec.ExecutionResult it produced, and the preflight outcome captured
+// alongside it into spec.CLIApplyResult, per the v0.3.0 PR1 CLI JSON
+// schema. The healthcheck/auto_rollback fields are inferred from
+// result.Status and result.Message's fixed, existing internal/swapper
+// prefixes ("start failed: ...", "healthcheck failed: ...", "rollback
+// healthcheck failed: ..."), rather than requiring new swapper fields, to
+// keep this PR's diff to internal/swapper minimal.
+func buildCLIApplyResult(m *spec.Manifest, result spec.ExecutionResult, pf preflightOutcome) spec.CLIApplyResult {
+	out := spec.CLIApplyResult{
+		ManifestID:      m.TaskID,
+		Target:          string(m.Target),
+		RunnerMode:      string(m.RunnerMode),
+		Noop:            result.Status == "noop",
+		SnapshotID:      result.SnapshotID,
+		PreviousTarget:  result.PreviousTarget,
+		DesiredTarget:   result.DesiredTarget,
+		InProgressState: result.Status == "stop_failed" || result.Status == "swap_failed" || result.Status == "rollback_failed",
+		Preflight: spec.CLIPreflightResult{
+			Executed:       pf.Executed,
+			OK:             pf.OK,
+			ExitCode:       pf.ExitCode,
+			DurationMs:     pf.Duration.Milliseconds(),
+			StderrRedacted: pf.Stderr,
+		},
+	}
+
+	originalHealthExecuted := result.Status == "healthy" || result.Status == "state_write_failed" ||
+		((result.Status == "rolled_back" || result.Status == "rollback_failed") && strings.HasPrefix(result.Message, "healthcheck failed"))
+	originalHealthOK := result.Status == "healthy" || result.Status == "state_write_failed"
+	out.Healthcheck = spec.CLIHealthcheckResult{
+		Executed:       originalHealthExecuted,
+		OK:             originalHealthOK,
+		ReasonRedacted: masker.MaskAndTruncate(result.Message, maskedReasonMaxBytes),
+	}
+
+	triggered := result.Status == "rolled_back" || result.Status == "rollback_failed"
+	rollbackOK := result.Status == "rolled_back"
+	rollbackHealthOK := rollbackOK || (result.Status == "rollback_failed" && result.MaskedLogTail != "")
+	out.AutoRollback = spec.CLIAutoRollbackResult{
+		Triggered:     triggered,
+		OK:            rollbackOK,
+		HealthcheckOK: triggered && rollbackHealthOK,
+	}
+	return out
 }
 
 // ---- rollback ----
 
 func runRollback(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	started := time.Now()
 	fs := flag.NewFlagSet("rollback", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	stateDir := fs.String("state-dir", artifact.DefaultStateDir, "repin state directory")
 	snapshotID := fs.String("snapshot-id", "", "snapshot id to roll back to (default: active snapshot in state.json)")
 	javaHome := fs.String("java-home", "", "JAVA_HOME to run catalina.sh with (required for target=tomcat, runner_mode=catalina)")
 	healthTimeout := fs.Duration("health-timeout", 60*time.Second, "healthcheck timeout if the manifest sets no healthcheck.http.timeout_seconds")
+	jsonOut := fs.Bool("json", false, "emit a single JSON result document to stdout")
 	var allowPaths stringSlice
 	fs.Var(&allowPaths, "allow-path", "explicit allowlisted root (repeatable); demo/tests only")
 	if err := fs.Parse(args); err != nil {
+		return 1
+	}
+	fail := func(stage string, err error) int {
+		if *jsonOut {
+			return emitJSONError(stdout, "rollback", started, 1, stage, err)
+		}
+		fmt.Fprintln(stderr, maskErr(err))
 		return 1
 	}
 
@@ -567,31 +864,26 @@ func runRollback(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	if resolvedSnapshotID == "" {
 		st, err := readStateFile(filepath.Join(*stateDir, "state.json"))
 		if err != nil {
-			fmt.Fprintln(stderr, maskErr(err))
-			return 1
+			return fail(spec.StageManifestRead, err)
 		}
 		resolvedSnapshotID = st.ActiveSnapshotID
 	}
 	if resolvedSnapshotID == "" {
-		fmt.Fprintln(stderr, "rollback: no snapshot id available (pass --snapshot-id or set state.json active_snapshot_id)")
-		return 1
+		return fail(spec.StageManifestRead, errors.New("rollback: no snapshot id available (pass --snapshot-id or set state.json active_snapshot_id)"))
 	}
 
 	manifestSnapshotPath := filepath.Join(*stateDir, "snapshots", resolvedSnapshotID, "manifest.json")
 	raw, err := os.ReadFile(manifestSnapshotPath)
 	if err != nil {
-		fmt.Fprintln(stderr, maskErr(fmt.Errorf("unknown snapshot %q: %w", resolvedSnapshotID, err)))
-		return 1
+		return fail(spec.StageManifestRead, fmt.Errorf("unknown snapshot %q: %w", resolvedSnapshotID, err))
 	}
 	var m spec.Manifest
 	if err := json.Unmarshal(raw, &m); err != nil {
-		fmt.Fprintln(stderr, maskErr(fmt.Errorf("reading snapshot %q manifest: %w", resolvedSnapshotID, err)))
-		return 1
+		return fail(spec.StageManifestRead, fmt.Errorf("reading snapshot %q manifest: %w", resolvedSnapshotID, err))
 	}
 
 	if m.Target == spec.TargetTomcat && m.RunnerMode == spec.RunnerModeCatalina && *javaHome == "" {
-		fmt.Fprintln(stderr, "rollback: --java-home is required for target=tomcat with runner_mode=catalina")
-		return 1
+		return fail(spec.StageFlagParse, errors.New("rollback: --java-home is required for target=tomcat with runner_mode=catalina"))
 	}
 
 	logPath := ""
@@ -627,8 +919,30 @@ func runRollback(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	}
 
 	result := swapper.Rollback(ctx, resolvedSnapshotID, req, deps)
-	printJSON(stdout, result)
-	return result.ExitCode
+	if !*jsonOut {
+		printJSON(stdout, result)
+		return result.ExitCode
+	}
+
+	cliResult := spec.CLIRollbackResult{
+		SnapshotID:      result.SnapshotID,
+		Target:          string(m.Target),
+		RunnerMode:      string(m.RunnerMode),
+		PreviousTarget:  result.PreviousTarget,
+		RestoredTarget:  result.DesiredTarget,
+		Idempotent:      result.Idempotent,
+		InProgressState: result.Status == "rollback_failed",
+		Healthcheck: spec.CLIHealthcheckResult{
+			Executed:       result.Status == "rolled_back" || result.Status == "rollback_failed",
+			OK:             result.Status == "rolled_back",
+			ReasonRedacted: masker.MaskAndTruncate(result.Message, maskedReasonMaxBytes),
+		},
+	}
+	errStage, errMsg := "", ""
+	if result.ExitCode != spec.ExitSuccess {
+		errStage, errMsg = spec.StageRollback, result.Message
+	}
+	return emitJSONResult(stdout, "rollback", started, result.ExitCode, result.Status, cliResult, errStage, errMsg)
 }
 
 func readStateFile(path string) (spec.StateFile, error) {
