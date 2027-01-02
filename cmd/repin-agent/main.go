@@ -30,6 +30,7 @@ import (
 	"github.com/bwahn/repin/internal/inventory"
 	"github.com/bwahn/repin/internal/manifest"
 	"github.com/bwahn/repin/internal/masker"
+	"github.com/bwahn/repin/internal/platform"
 	"github.com/bwahn/repin/internal/swapper"
 	"github.com/bwahn/repin/pkg/spec"
 )
@@ -316,6 +317,11 @@ func runVerify(args []string, stdout, stderr io.Writer) int {
 		return fail(spec.StageVerify, err)
 	}
 
+	hostProfile := platform.Detect()
+	if err := platform.CheckCompatibility(m.Platform, hostProfile); err != nil {
+		return fail(spec.StageVerify, err)
+	}
+
 	if !*jsonOut {
 		printJSON(stdout, m)
 		return 0
@@ -325,6 +331,7 @@ func runVerify(args []string, stdout, stderr io.Writer) int {
 	if m.Artifact.LocalPath != "" {
 		sourceType = "local"
 	}
+	compatible := m.Platform != nil
 	result := spec.CLIVerifyResult{
 		ManifestID:         m.TaskID,
 		Target:             string(m.Target),
@@ -335,6 +342,11 @@ func runVerify(args []string, stdout, stderr io.Writer) int {
 		SHA256Verified:     true,
 		KeyFingerprint:     keyFingerprint(pub),
 		ArtifactSourceType: sourceType,
+		ArtifactOrigin:     m.ArtifactOrigin,
+		PlatformRequired:   m.Platform,
+	}
+	if m.Platform != nil {
+		result.PlatformCompatible = &compatible
 	}
 	return emitJSONResult(stdout, "verify", started, 0, "", result, "", "")
 }
@@ -687,6 +699,10 @@ func runApply(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 
 	if status, reason := classifyManaged(m.ManifestPayload, mOpts.AllowPaths); status != spec.LayoutManaged {
 		return fail(spec.StageClassify, fmt.Errorf("refusing UNMANAGED target: %s", reason))
+	}
+
+	if err := platform.CheckCompatibility(m.Platform, platform.Detect()); err != nil {
+		return fail(spec.StageVerify, err)
 	}
 
 	if m.Target == spec.TargetTomcat && m.RunnerMode == spec.RunnerModeCatalina && *javaHome == "" {

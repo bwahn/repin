@@ -1175,3 +1175,81 @@ func TestCheckJSONStructure_WithinDepthLimitAccepted(t *testing.T) {
 		t.Fatalf("unexpected error within the depth limit: %v", err)
 	}
 }
+
+func TestVerify_PlatformOmittedPasses(t *testing.T) {
+	tomcatRoot, javaRoot := testRoots(t)
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	payload := validTomcatPayload(t, tomcatRoot)
+
+	raw := signManifest(t, priv, payload)
+	if _, err := Verify(raw, pub, baseOptions([]string{tomcatRoot, javaRoot})); err != nil {
+		t.Fatalf("Verify with omitted platform/artifact_origin: %v", err)
+	}
+}
+
+func TestVerify_ArtifactOriginValid(t *testing.T) {
+	tomcatRoot, javaRoot := testRoots(t)
+	pub, priv, _ := ed25519.GenerateKey(nil)
+
+	for _, origin := range []string{"binary", "source_build"} {
+		payload := validTomcatPayload(t, tomcatRoot)
+		payload.ArtifactOrigin = origin
+		raw := signManifest(t, priv, payload)
+		if _, err := Verify(raw, pub, baseOptions([]string{tomcatRoot, javaRoot})); err != nil {
+			t.Fatalf("Verify with artifact_origin=%q: %v", origin, err)
+		}
+	}
+}
+
+func TestVerify_ArtifactOriginInvalid(t *testing.T) {
+	tomcatRoot, javaRoot := testRoots(t)
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	payload := validTomcatPayload(t, tomcatRoot)
+	payload.ArtifactOrigin = "bogus"
+	raw := signManifest(t, priv, payload)
+	if _, err := Verify(raw, pub, baseOptions([]string{tomcatRoot, javaRoot})); err == nil {
+		t.Fatalf("expected error for invalid artifact_origin")
+	}
+}
+
+func TestVerify_PlatformValid(t *testing.T) {
+	tomcatRoot, javaRoot := testRoots(t)
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	payload := validTomcatPayload(t, tomcatRoot)
+	payload.Platform = &spec.PlatformSpec{
+		OS:          "linux",
+		Arch:        "amd64",
+		Distro:      "rocky",
+		DistroMajor: "9",
+		Libc:        "glibc",
+		LibcMin:     "2.34",
+	}
+	raw := signManifest(t, priv, payload)
+	if _, err := Verify(raw, pub, baseOptions([]string{tomcatRoot, javaRoot})); err != nil {
+		t.Fatalf("Verify with valid platform: %v", err)
+	}
+}
+
+func TestVerify_PlatformInvalidFields(t *testing.T) {
+	tomcatRoot, javaRoot := testRoots(t)
+	pub, priv, _ := ed25519.GenerateKey(nil)
+
+	cases := []spec.PlatformSpec{
+		{OS: "Linux!"},
+		{Arch: "AMD64"},
+		{Distro: "Rocky Linux"},
+		{DistroMajor: "nine"},
+		{Libc: "bionic"},
+		{Libc: "glibc", LibcMin: "not-a-version"},
+		{LibcMin: "2.34"}, // libc_min without libc
+	}
+	for i, pf := range cases {
+		payload := validTomcatPayload(t, tomcatRoot)
+		platform := pf
+		payload.Platform = &platform
+		raw := signManifest(t, priv, payload)
+		if _, err := Verify(raw, pub, baseOptions([]string{tomcatRoot, javaRoot})); err == nil {
+			t.Fatalf("case %d: expected error for platform %+v", i, pf)
+		}
+	}
+}

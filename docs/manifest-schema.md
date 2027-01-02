@@ -21,6 +21,8 @@ A manifest is a single typed JSON document describing one upgrade task for one r
 | `healthcheck` | object | At least one of `http` or `log_pattern`. See "Healthcheck rules" below. |
 | `fatal_log_patterns` | array of string | Bounded literal substrings (not regexes). Max count and max length per pattern are enforced at verify time. Default set (always active): `UnsupportedClassVersionError`, `NoSuchMethodError`, `ClassNotFoundException`, `Address already in use`. A manifest may add more within the bound. |
 | `expires_at` | string (RFC3339, UTC) | Manifest is rejected if the current time is at or past this timestamp. |
+| `artifact_origin` | optional enum: `"binary"` \| `"source_build"` | Declares the artifact's build provenance. Omitted/absent on every v0.1–v0.2.x manifest; existing manifests keep validating unchanged. Any other non-empty value is rejected at `verify` time. |
+| `platform` | optional object | Declares the host platform this manifest's artifact requires. See "Platform compatibility" below. Omitted entirely on every existing manifest (including the Docker E2E fixtures), which keep passing unchanged. |
 | `signature` | string (base64) | Ed25519 signature over the canonical payload. Excluded from the payload it signs. |
 
 ### nginx preflight
@@ -82,6 +84,23 @@ or, only when the CLI is invoked with `--allow-local-artifact`:
 
 - `http.url` host must be a loopback address (`127.0.0.1`, `::1`, or `localhost`) — this is enforced to prevent SSRF. Scheme may be `http` or `https` since it targets the local instance.
 - `log_pattern.path` is a fixed, literal file path (no globbing, no shell expansion). At verify time it is resolved with `filepath.EvalSymlinks` and checked for containment in the allowlist, exactly like `symlink_path` and `catalina_base` — a path that resolves outside the allowlist, or escapes it via a symlink, is rejected. For `target == "jdk"`, where no `catalina_base` exists, `log_pattern.path` is still just an ordinary fixed path subject to this same check — it is not derived from or constrained by any Tomcat instance layout.
+
+### Platform compatibility
+
+```json
+"platform": {
+  "os": "linux",
+  "arch": "amd64",
+  "distro": "rocky",
+  "distro_major": "9",
+  "libc": "glibc",
+  "libc_min": "2.34"
+}
+```
+
+Every field is optional; an omitted field is never checked. `os`/`arch`/`distro` match `^[a-z0-9._-]{1,32}$`; `distro_major` matches `^\d+$`; `libc` is `"glibc"` or `"musl"`; `libc_min` is a numeric dot version `^\d+(\.\d+){1,2}$`, comparable by dot-separated integer segments (`2.9 < 2.34`, `2.34 == 2.34`, `2.34.1 > 2.34`). `libc_min` without `libc` is rejected at `verify` time.
+
+At `apply`/`verify` time, `internal/platform.CheckCompatibility` checks every set field against the detected host profile (`internal/platform.Detect`, which reads `/etc/os-release` and identifies glibc/musl without a shell). Any mismatch — or a host field the manifest needs that cannot be determined (e.g. `libc_min` on a minimal image without `/usr/bin/getconf`) — refuses the task (exit `1`, `status: "refused"`, `error.stage: "verify"`) strictly before staging, preflight, stop, or swap. See `docs/telemetry-schema.md` for the full fail-closed rules and rationale (this lets a future OS-specific source build and a prebuilt binary artifact share one manifest contract).
 
 ## Canonicalization rule
 

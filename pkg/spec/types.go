@@ -111,6 +111,24 @@ type ManifestPayload struct {
 	Healthcheck      HealthcheckSpec `json:"healthcheck"`
 	FatalLogPatterns []string        `json:"fatal_log_patterns"`
 	ExpiresAt        string          `json:"expires_at"`
+	// ArtifactOrigin and Platform are optional, backwards-compatible
+	// fields letting a manifest declare the artifact's build provenance
+	// and the host platform it requires. Both are omitted by every
+	// existing manifest, which continues to pass validation unchanged.
+	ArtifactOrigin string        `json:"artifact_origin,omitempty"`
+	Platform       *PlatformSpec `json:"platform,omitempty"`
+}
+
+// PlatformSpec declares the host platform a manifest's artifact requires,
+// checked by internal/platform.CheckCompatibility. Every field is
+// optional; an unset field is never checked against the host.
+type PlatformSpec struct {
+	OS          string `json:"os,omitempty"`
+	Arch        string `json:"arch,omitempty"`
+	Distro      string `json:"distro,omitempty"`
+	DistroMajor string `json:"distro_major,omitempty"`
+	Libc        string `json:"libc,omitempty"`
+	LibcMin     string `json:"libc_min,omitempty"`
 }
 
 // Manifest wraps the signed payload with its detached signature.
