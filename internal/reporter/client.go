@@ -97,6 +97,10 @@ func NewClient(cfg Config) (*Client, error) {
 	} else {
 		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
+	if cfg.MaxIdleConnsPerHost > 0 {
+		transport.MaxIdleConnsPerHost = cfg.MaxIdleConnsPerHost
+		transport.MaxIdleConns = cfg.MaxIdleConnsPerHost
+	}
 
 	return &Client{
 		baseURL:    r.baseURL,
@@ -121,11 +125,11 @@ type SendResult struct {
 }
 
 type ingestResponse struct {
-	Accepted     bool   `json:"accepted"`
-	Deduplicated bool   `json:"deduplicated"`
-	DigestSHA256 string `json:"digest_sha256"`
-	EventsCreated int   `json:"events_created"`
-	HostID       string `json:"host_id"`
+	Accepted      bool   `json:"accepted"`
+	Deduplicated  bool   `json:"deduplicated"`
+	DigestSHA256  string `json:"digest_sha256"`
+	EventsCreated int    `json:"events_created"`
+	HostID        string `json:"host_id"`
 }
 
 // SendHeartbeat POSTs hb to /api/v1/ingest/heartbeat. Callers should call
